@@ -1,19 +1,167 @@
-from backend.routers import auth
 import flet as ft
-import os, time
+import os, time, re
 from datetime import datetime, date, timedelta
-from pages.api_client import get_cashier_history, get_unified_history, export_history_csv, save_receipt_pdf
+from pages.sidebar import Sidebar
+from pages.c_api_client import get_cashier_history, get_unified_history, export_history_csv, save_receipt_pdf
 
 DARK_RED   = "#8B0000"
-RED = "#A61E22"
-TEXT_WHITE = "#FFFFFF"
+RED = "#8B0000"
 GREEN_BUTTON = "#118C4F"
+
+PRINTER_NAME = "XP-58H"
+
+_PRINTER_STATUS_BAD = 0x2 | 0x80 | 0x1000     
+_PRINTER_ATTR_WORK_OFFLINE = 0x400            
+_JOB_CONTROL_DELETE = 5
+
+def _spooler_name(printer_name: str):
+    import win32print
+    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+    for p in win32print.EnumPrinters(flags):
+        n = p[2]
+        if n.lower() == printer_name.lower() or n.lower().endswith("\\" + printer_name.lower()):
+            return n
+    return None
+
+def printer_is_ready(printer_name: str):
+    try:
+        import win32print
+    except Exception:
+        return None
+    try:
+        name = _spooler_name(printer_name)
+        if not name:
+            return False
+        h = win32print.OpenPrinter(name)
+        try:
+            info = win32print.GetPrinter(h, 2)
+        finally:
+            win32print.ClosePrinter(h)
+        if info.get("Status", 0) & _PRINTER_STATUS_BAD:
+            return False
+        if info.get("Attributes", 0) & _PRINTER_ATTR_WORK_OFFLINE:
+            return False
+        return True
+    except Exception as ex:
+        print(f"[history] printer status check failed: {ex}")
+        return None
+
+def _queued_job_ids(printer_name: str):
+    try:
+        import win32print
+        name = _spooler_name(printer_name)
+        if not name:
+            return None
+        h = win32print.OpenPrinter(name)
+        try:
+            return {j["JobId"] for j in win32print.EnumJobs(h, 0, -1, 1)}
+        finally:
+            win32print.ClosePrinter(h)
+    except Exception:
+        return None
+
+def wait_until_printed(printer_name: str, jobs_before, wait: float = 6.0) -> bool:
+    if jobs_before is None:
+        return True
+    try:
+        import win32print
+        name = _spooler_name(printer_name)
+        if not name:
+            return True
+        deadline = time.time() + wait
+        while True:
+            h = win32print.OpenPrinter(name)
+            try:
+                mine = [j["JobId"] for j in win32print.EnumJobs(h, 0, -1, 1) if j["JobId"] not in jobs_before]
+                if not mine:
+                    return True
+                if time.time() >= deadline:
+                    for jid in mine:
+                        try:
+                            win32print.SetJob(h, jid, 0, None, _JOB_CONTROL_DELETE)
+                        except Exception as ex:
+                            print(f"[history] could not delete stuck job {jid}: {ex}")
+                    return False
+            finally:
+                win32print.ClosePrinter(h)
+            time.sleep(0.4)
+    except Exception as ex:
+        print(f"[history] print queue check failed: {ex}")
+        return True
+
+def _num(v, default=0.0):
+    try:
+        return float(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+def build_receipt_payload(s: dict) -> dict:
+    tx_type = str(s.get("product_type", "fuel")).lower()
+    total = _num(s.get("total_amount"))
+    paid = _num(s.get("paid_amount") or s.get("amount_paid") or s.get("cash_given") or s.get("cash"), total)
+    change = _num(s.get("change_amount") or s.get("change") or s.get("change_given"))
+
+    items = []
+    try:
+        from pages.receipt import build_items_list
+        items = build_items_list(s) or []
+    except Exception as ex:
+        print(f"[history] build_items_list failed: {ex}")
+
+    if not items:
+        name = str(s.get("product_name") or "").replace("₱", "P").strip()
+        qty = _num(s.get("quantity"))
+        m = re.search(r"\(([\d.]+)\s*(L|pcs?)\)", name, re.I)
+        if qty <= 0 and m:
+            qty = _num(m.group(1))
+        base_name = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
+
+        unit_price = _num(s.get("unit_price") or s.get("base_price") or s.get("price_per_liter") or s.get("price"))
+        pre_discount = _num(s.get("subtotal"), total + _num(s.get("discount_amount")))
+
+        if tx_type == "fuel" and qty > 0:
+            price = unit_price or pre_discount / qty
+            items.append(f"{(base_name or 'Fuel').split()[0]} {qty:.3f}L x P{price:.2f}")
+        elif tx_type == "oil" and qty > 0:
+            brand = str(s.get("brand") or "").strip()
+            oil_name = base_name or "Oil"
+            if brand and brand.lower() not in oil_name.lower():
+                oil_name = f"{brand} {oil_name}"
+            price = unit_price or pre_discount / qty
+            items.append(f"{oil_name} {int(qty)} x P{price:.2f}")
+        elif name:
+            items = [part.strip() for part in re.split(r"\s\+\s|(?<=\)),\s*", name) if part.strip()]
+
+    discount_amt = _num(s.get("discount_amount"))
+    discount_label = str(s.get("discount_label") or "Discount").replace("₱", "P") if discount_amt > 0 else ""
+    is_split = str(s.get("payment_method", "")).lower() == "split"
+    gcash_part = _num(s.get("gcash_amount")) if is_split else 0.0
+    grand_total = _num(s.get("grand_total"), total) if is_split else total
+    cash_due = max(grand_total - gcash_part, 0.0) if gcash_part else total
+    subtotal_amt = _num(s.get("subtotal"), grand_total + discount_amt) if discount_amt > 0 else grand_total
+    cash_paid = max(paid - gcash_part, 0.0) if gcash_part else paid
+
+    return {
+        "label": "" if items else str(s.get("product_name", "")).replace("₱", "P"),
+        "details": "",
+        "total": cash_due,
+        "paid": cash_paid,
+        "change": change,
+        "items": items,
+        "discount": discount_amt,
+        "discount_label": discount_label,
+        "subtotal": subtotal_amt,
+        "gcash": gcash_part,
+        "grand_total": grand_total,
+    }
 
 def cashier_history(page: ft.Page, auth: dict):
     page.title = "Transaction History"
     page.bgcolor = "#F5F5F5"
     page.padding = 0
     page.theme = ft.Theme(color_scheme_seed=DARK_RED)
+
+    sidebar = Sidebar(page, auth, active="history")
 
     cache = auth.get("history_cache", {})
 
@@ -22,8 +170,8 @@ def cashier_history(page: ft.Page, auth: dict):
     
     cached_sales = cache.get("sales", [])
 
-    fuel_count_init = sum(1 if s.get("product_type") == "fuel" else str(s.get("product_name", "")).count("L)") for s in cached_sales)
-    oil_count_init  = sum(1 if s.get("product_type") == "oil" else str(s.get("product_name", "")).count("pcs)") for s in cached_sales)
+    fuel_count_init = cache.get("total_fuel_count", sum(1 if s.get("product_type") == "fuel" else str(s.get("product_name", "")).count("L)") for s in cached_sales))
+    oil_count_init  = cache.get("total_oil_count", sum(1 if s.get("product_type") == "oil" else str(s.get("product_name", "")).count("pcs)") for s in cached_sales))
 
     fuel_sales_text = ft.Text(str(fuel_count_init), size=20, weight=ft.FontWeight.BOLD, color="#C62828")
     oil_sales_text  = ft.Text(str(oil_count_init), size=20, weight=ft.FontWeight.BOLD, color="#6A1B9A")
@@ -58,9 +206,10 @@ def cashier_history(page: ft.Page, auth: dict):
         options=[ft.dropdownm2.Option("all", "All Products")]
     )
 
-    page_info_text = ft.Text("Page 1", size=13, weight=ft.FontWeight.BOLD, color="#555555")
-    prev_btn = ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, icon_color=DARK_RED, tooltip="Previous Page")
-    next_btn = ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, icon_color=DARK_RED, tooltip="Next Page")
+    max_pages_init = max(1, (pagination_state["total_count"] + pagination_state["page_size"] - 1) // pagination_state["page_size"])
+    page_info_text = ft.Text(f"Page 1 of {max_pages_init}", size=13, weight=ft.FontWeight.BOLD, color="#555555")
+    prev_btn = ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, icon_color=DARK_RED, tooltip="Previous Page", disabled=True)
+    next_btn = ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, icon_color=DARK_RED, tooltip="Next Page", disabled=(pagination_state["current_page"] >= max_pages_init))
 
     def is_mounted(control):
         try:
@@ -117,7 +266,7 @@ def cashier_history(page: ft.Page, auth: dict):
             period_dropdown.value = "all"
             pagination_state["current_page"] = 1
             safe_ui_refresh(period_dropdown, from_date)
-            load_data()
+            load_data(silent=False)
 
     def handle_to_date_change(e):
         if to_datepicker.value:
@@ -126,7 +275,7 @@ def cashier_history(page: ft.Page, auth: dict):
             period_dropdown.value = "all"
             pagination_state["current_page"] = 1
             safe_ui_refresh(period_dropdown, to_date)
-            load_data()
+            load_data(silent=False)
 
     from_datepicker = ft.DatePicker(on_change=handle_from_date_change)
     to_datepicker = ft.DatePicker(on_change=handle_to_date_change)
@@ -146,7 +295,7 @@ def cashier_history(page: ft.Page, auth: dict):
         period_dropdown.value = "all"
         pagination_state["current_page"] = 1
         safe_ui_refresh(period_dropdown, from_date)
-        load_data()
+        load_data(silent=False)
 
     def clear_to_date(e):
         to_date.value = ""
@@ -154,7 +303,7 @@ def cashier_history(page: ft.Page, auth: dict):
         period_dropdown.value = "all"
         pagination_state["current_page"] = 1
         safe_ui_refresh(period_dropdown, to_date)
-        load_data()
+        load_data(silent=False)
 
     def handle_period_change(e):
         today = date.today()
@@ -178,7 +327,7 @@ def cashier_history(page: ft.Page, auth: dict):
 
         pagination_state["current_page"] = 1
         safe_ui_refresh(from_date, to_date)
-        load_data()
+        load_data(silent=False)
 
     period_dropdown = ft.DropdownM2(
         label="Period", value="all", filled=True, fill_color="white", border_radius=6, 
@@ -284,27 +433,54 @@ def cashier_history(page: ft.Page, auth: dict):
         def bg_print():
             tx_type = s.get("product_type", "fuel")
             sale_id = s.get("id") or s.get("sale_id")
-            paid = s.get("amount_paid", s.get("paid_amount", s.get("total_amount", 0.0)))
-            change = s.get("change_given", s.get("change_amount", 0.0))
-            qty_unit = f"{s.get('quantity', 0):.1f}{s.get('unit','')}"
-            
-            payload = {
-                "label": s.get("product_name", ""),
-                "details": f"{qty_unit} ({s.get('pump_name','-')})" if s.get("pump_name") and s.get("pump_name") != "-" else qty_unit,
-                "total": float(s.get("total_amount", 0.0)),
-                "paid": float(paid),
-                "change": float(change)
-            }
+            payload = build_receipt_payload(s)
+            print(f"[history] reprint row: {s}")
+            print(f"[history] reprint payload: {payload}")
             try:
-                from pages.change import print_receipt_locally
-                print_receipt_locally(payload, printer_name="XP-58H")
-                show_snack("Receipt printed directly to thermal printer!", color=GREEN_BUTTON)
+                from pages.change import (
+                    print_receipt_bluetooth, print_receipt_usb,
+                    BT_COM_PORT, BT_MAC, PRINTER_MODE,
+                )
+                mode = (PRINTER_MODE or "auto").lower()
+                method = None
+                errors = []
+
+                if mode in ("auto", "bluetooth") and (mode == "bluetooth" or BT_COM_PORT or BT_MAC):
+                    try:
+                        print_receipt_bluetooth(payload)
+                        method = "Bluetooth"
+                    except Exception as bt_err:
+                        errors.append(f"Bluetooth: {bt_err}")
+
+                if method is None and mode in ("auto", "usb"):
+                    try:
+                        if printer_is_ready(PRINTER_NAME) is False:
+                            raise RuntimeError(f"{PRINTER_NAME} is not connected or is offline")
+                        jobs_before = _queued_job_ids(PRINTER_NAME)
+                        print_receipt_usb(payload, PRINTER_NAME)
+                        if not wait_until_printed(PRINTER_NAME, jobs_before):
+                            raise RuntimeError("the printer is not responding")
+                        method = "USB"
+                    except Exception as usb_err:
+                        errors.append(f"USB: {usb_err}")
+
+                if method is None:
+                    raise RuntimeError(" | ".join(errors) or f"no printer method available for mode '{mode}'")
+                show_snack(f"Receipt printed directly to thermal printer ({method})!", color=GREEN_BUTTON)
             except Exception as err:
                 print(f"[history] Thermal printer error: {err}. Falling back to PDF...")
                 try:
+                    from pages.change import log_print_error
+                    log_print_error(f"[history] thermal printer error, falling back to PDF: {err}")
+                except Exception:
+                    pass
+                try:
                     receipt_no = s.get("receipt_no") or f"REC-{sale_id}"
-                    path = save_receipt_pdf(auth, sale_id, receipt_no, tx_type)
-                    show_snack(f"Printer offline - Receipt PDF saved to {path}", color=GREEN_BUTTON)
+                    pdf_id = s.get("receipt_no") if str(tx_type).lower() == "multi" else sale_id
+                    if not pdf_id:
+                        raise ValueError("this sale has no id/reference")
+                    path = save_receipt_pdf(auth, pdf_id, receipt_no, tx_type)
+                    show_snack(f"Printer failed ({str(err)[:90]}) - Receipt PDF saved to {path}", color=GREEN_BUTTON)
                 except Exception as pdf_err:
                     show_snack(f"Failed to generate receipt: {pdf_err}", color=DARK_RED)
 
@@ -374,18 +550,8 @@ def cashier_history(page: ft.Page, auth: dict):
 
     table_column = ft.Column(controls=initial_controls, spacing=0, scroll=ft.ScrollMode.ADAPTIVE)
 
-    async def go_logout(e):
-        await page.shared_preferences.remove("gastokita.auth_token")
-        await page.shared_preferences.remove("gastokita.user_json")
-        auth.clear()
-        auth.update({"token": None, "role": None, "user": None})
-        page.controls.clear()
-        from app import main as app_main
-        await app_main(page)
-        page.update()
-
-    def load_data():
-        if is_mounted(table_column):
+    def load_data(silent=True):
+        if not silent and is_mounted(table_column):
             table_column.controls = [
                 table_header, 
                 ft.Container(
@@ -399,7 +565,7 @@ def cashier_history(page: ft.Page, auth: dict):
             safe_ui_refresh(table_column)
 
         def bg():
-            time.sleep(0.05)
+            time.sleep(0.1)
             sd = from_date.value.strip() if from_date.value else None
             ed = to_date.value.strip() if to_date.value else None
             try: 
@@ -440,8 +606,6 @@ def cashier_history(page: ft.Page, auth: dict):
 
                 auth["history_cache"] = data
 
-                summary = data.get("summary", {}) if isinstance(data.get("summary"), dict) else {}
-
                 total_sales_text.value = f"₱{float(data.get('total_amount',0) or 0):,.2f}"
                 total_cnt = int(data.get("total_count",0) or 0)
                 transactions_text.value = str(total_cnt)
@@ -475,24 +639,25 @@ def cashier_history(page: ft.Page, auth: dict):
                 )
             except Exception as ex:
                 print(f"[history] load_data error: {ex}")
-                table_column.controls = [
-                    table_header, 
-                    ft.Container(padding=20, content=ft.Text(f"Failed to load transactions: {ex}", size=13, color="#C62828"))
-                ]
-                safe_ui_refresh(table_column)
+                if not auth.get("history_cache"):
+                    table_column.controls = [
+                        table_header, 
+                        ft.Container(padding=20, content=ft.Text(f"Failed to load transactions: {ex}", size=13, color="#C62828"))
+                    ]
+                    safe_ui_refresh(table_column)
 
         page.run_thread(bg)
 
     def on_prev_page(e):
         if pagination_state["current_page"] > 1:
             pagination_state["current_page"] -= 1
-            load_data()
+            load_data(silent=False)
 
     def on_next_page(e):
         max_pages = max(1, (pagination_state["total_count"] + pagination_state["page_size"] - 1) // pagination_state["page_size"])
         if pagination_state["current_page"] < max_pages:
             pagination_state["current_page"] += 1
-            load_data()
+            load_data(silent=False)
 
     prev_btn.on_click = on_prev_page
     next_btn.on_click = on_next_page
@@ -500,7 +665,7 @@ def cashier_history(page: ft.Page, auth: dict):
     def handle_type_change(e):
         pagination_state["current_page"] = 1
         rebuild_product_options()
-        load_data()
+        load_data(silent=False)
 
     def handle_product_change(e):
         filtered = apply_product_filter(last_loaded_sales["data"])
@@ -509,7 +674,7 @@ def cashier_history(page: ft.Page, auth: dict):
 
     def handle_attendant_change(e):
         pagination_state["current_page"] = 1
-        load_data()
+        load_data(silent=False)
 
     type_dropdown.on_change = handle_type_change
     product_dropdown.on_change = handle_product_change
@@ -575,7 +740,7 @@ def cashier_history(page: ft.Page, auth: dict):
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
                 ft.Row(spacing=10, controls=[
-                    ft.TextButton("← Back", style=ft.ButtonStyle(color="white"), on_click=go_back),
+                    sidebar.menu_button(),
                     ft.Text("History", size=28, weight=ft.FontWeight.BOLD, color="white"),
                 ]),
                 ft.Row(spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
@@ -587,36 +752,13 @@ def cashier_history(page: ft.Page, auth: dict):
         ),
     )
 
-    footer = ft.Container(
-        height=80,
-        bgcolor=RED,
-        padding=ft.Padding.symmetric(vertical=14, horizontal=24),
-        content=ft.Row(
-            alignment=ft.MainAxisAlignment.END,
-            controls=[
-                ft.Container(
-                    content=ft.Row(
-                        [
-                            ft.Icon(ft.Icons.LOGOUT, color=TEXT_WHITE, size=16),
-                            ft.Text("LOGOUT", color=TEXT_WHITE, size=13, weight=ft.FontWeight.BOLD)
-                        ],
-                        spacing=6
-                    ),
-                    bgcolor="#6B6B6B",
-                    border_radius=6,
-                    padding=ft.Padding.symmetric(vertical=8, horizontal=14),
-                    ink=True,
-                    on_click=go_logout
-                )
-            ]
-        )
-    )
+    footer = ft.Container(height=80, bgcolor=RED)
 
     content = ft.Container(
         content=ft.Column(controls=[summary_row, ft.Container(height=16), filters_section, ft.Container(height=16), table_section, ft.Container(height=16), ft.Row(controls=[export_button], alignment=ft.MainAxisAlignment.END)], scroll=ft.ScrollMode.ADAPTIVE, spacing=0, expand=True),
         padding=ft.Padding.all(24), expand=True,
     )
 
-    load_data()
+    load_data(silent=True)
 
-    return ft.Column(controls=[header, content, footer], spacing=0, expand=True)
+    return sidebar.wrap(ft.Column(controls=[header, content, footer], spacing=0, expand=True))

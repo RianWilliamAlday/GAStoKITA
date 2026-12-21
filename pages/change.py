@@ -1,14 +1,59 @@
 import os
+import time
 import flet as ft
-from pages.api_client import save_receipt_pdf, BASE_URL
+from pages.sidebar import Sidebar
+from pages.c_api_client import save_receipt_pdf
+from pages.receipt import build_items_list
 
-RED = "#A61E22"
+RED = "#8B0000"
 LIGHT_GRAY = "#E9E9E9"
 CARD_GRAY = "#D9D9D9"
 GREEN_BUTTON = "#118C4F"
 
-def check_printer(name="XP-58H"):
-    """Checks via WMI whether the local Windows USB thermal printer is online."""
+
+PRINTER_NAME = "XP-58H"
+PRINTER_MODE = os.getenv("PRINTER_MODE", "auto")
+BT_COM_PORT = os.getenv("BT_PRINTER_COM", "COM6")
+BT_MAC = os.getenv("BT_PRINTER_MAC", "")
+BT_CHANNEL = int(os.getenv("BT_PRINTER_CHANNEL", "1"))
+BT_CHUNK_SIZE = 512
+
+
+def log_print_error(msg: str):
+    try:
+        import datetime
+        base = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "GAStoKITA")
+        os.makedirs(base, exist_ok=True)
+        with open(os.path.join(base, "print.log"), "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+    except Exception:
+        pass
+
+class _EscBuf:
+
+    def __init__(self):
+        self.buf = bytearray(b"\x1b@")
+
+    def set(self, align="left", bold=False, width=1, height=1):
+        a = {"left": 0, "center": 1, "right": 2}.get(align, 0)
+        w = max(1, min(int(width), 8))
+        h = max(1, min(int(height), 8))
+        self.buf += b"\x1ba" + bytes([a])
+        self.buf += b"\x1bE" + bytes([1 if bold else 0])
+        self.buf += b"\x1d!" + bytes([((w - 1) << 4) | (h - 1)])
+
+    def text(self, s: str):
+        self.buf += s.encode("cp437", errors="replace")
+
+    def cut(self):
+        self.buf += b"\n\n\n\n" + b"\x1dV\x42\x00"
+
+    @property
+    def output(self) -> bytes:
+        return bytes(self.buf)
+
+
+def check_printer(name=PRINTER_NAME):
     try:
         import win32com.client
         wmi = win32com.client.GetObject("winmgmts:")
@@ -19,18 +64,14 @@ def check_printer(name="XP-58H"):
         print(f"WMI check fail, attempting print anyway: {e}")
         return True
 
-def print_receipt_locally(payload: dict, printer_name: str = "XP-58H"):
-    """Direct ESC/POS thermal print over local USB."""
-    if not check_printer(printer_name):
-        raise Exception("Printer offline or USB unplugged")
 
-    from escpos.printer import Win32Raw
-    p = Win32Raw(printer_name)
-    
+def build_receipt_bytes(payload: dict) -> bytes:
+    p = _EscBuf()
+
     p.set(align='center', bold=True, width=2, height=2)
-    p.text("GASTOKITA\n")
+    p.text("U-Fuel\n")
     p.set(align='center', bold=False, width=1, height=1)
-    p.text("U-Fuel Receipt\n")
+    p.text("GAStoKITA Receipt\n")
     p.text("------------------------------\n")
     p.set(align='left')
 
@@ -42,8 +83,18 @@ def print_receipt_locally(payload: dict, printer_name: str = "XP-58H"):
         line = f"{payload.get('label','')} {payload.get('details','')}".strip()
         p.text(f"{line}\n")
 
-    p.text(f"Due:  P{payload.get('total',0):.2f}\n")
-    p.text(f"Paid: P{payload.get('paid',0):.2f}\n")
+    if payload.get("discount"):
+        p.text(f"Subtotal: P{payload.get('subtotal',0):.2f}\n")
+        p.text(f"{payload.get('discount_label') or 'Discount'}: -P{payload.get('discount',0):.2f}\n")
+
+    if payload.get("gcash"):
+        p.text(f"Total:    P{payload.get('grand_total',0):.2f}\n")
+        p.text(f"GCash:    P{payload.get('gcash',0):.2f}\n")
+        p.text(f"Cash due: P{payload.get('total',0):.2f}\n")
+        p.text(f"Cash paid: P{payload.get('paid',0):.2f}\n")
+    else:
+        p.text(f"Due:  P{payload.get('total',0):.2f}\n")
+        p.text(f"Paid: P{payload.get('paid',0):.2f}\n")
     p.set(align='center', bold=True, width=2, height=2)
     p.text(f"\nP {payload.get('change',0):.2f}\n")
     p.set(align='center', bold=True, width=1, height=1)
@@ -52,12 +103,116 @@ def print_receipt_locally(payload: dict, printer_name: str = "XP-58H"):
     p.text("Thank you!\n")
     p.text("------------------------------\n")
     p.cut()
-    p.close()
+
+    return p.output
+
+def _chunks(data: bytes, size: int = BT_CHUNK_SIZE):
+    for i in range(0, len(data), size):
+        yield data[i:i + size]
+
+def _send_bluetooth_serial(data: bytes, port: str):
+    import serial
+
+    with serial.Serial(port, baudrate=9600, timeout=3, write_timeout=10) as ser:
+        for chunk in _chunks(data):
+            ser.write(chunk)
+            ser.flush()
+            time.sleep(0.05)
+        time.sleep(0.5)
+
+def _send_bluetooth_socket(data: bytes, mac: str, channel: int):
+    import socket
+
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    s.settimeout(10)
+    try:
+        s.connect((mac, channel))
+        for chunk in _chunks(data):
+            s.sendall(chunk)
+            time.sleep(0.05)
+        time.sleep(0.5)
+    finally:
+        s.close()
+
+
+def print_receipt_bluetooth(payload: dict):
+    data = build_receipt_bytes(payload)
+    errors = []
+
+    if BT_COM_PORT:
+        try:
+            _send_bluetooth_serial(data, BT_COM_PORT)
+            return
+        except Exception as e:
+            errors.append(f"COM port {BT_COM_PORT}: {e}")
+
+    if BT_MAC:
+        try:
+            _send_bluetooth_socket(data, BT_MAC, BT_CHANNEL)
+            return
+        except Exception as e:
+            errors.append(f"RFCOMM {BT_MAC}: {e}")
+
+    if not errors:
+        raise Exception("Bluetooth printer not configured (set BT_COM_PORT or BT_MAC)")
+    raise Exception("Bluetooth print failed - " + "; ".join(errors))
+
+
+def _send_usb_raw(data: bytes, printer_name: str):
+    import win32print
+
+    h = win32print.OpenPrinter(printer_name)
+    try:
+        win32print.StartDocPrinter(h, 1, ("Receipt", None, "RAW"))
+        try:
+            win32print.StartPagePrinter(h)
+            win32print.WritePrinter(h, data)
+            win32print.EndPagePrinter(h)
+        finally:
+            win32print.EndDocPrinter(h)
+    finally:
+        win32print.ClosePrinter(h)
+
+
+def print_receipt_usb(payload: dict, printer_name: str = PRINTER_NAME):
+    if not check_printer(printer_name):
+        raise Exception("Printer offline or USB unplugged")
+
+    data = build_receipt_bytes(payload)
+    _send_usb_raw(data, printer_name)
+
+
+def print_receipt_locally(payload: dict, printer_name: str = PRINTER_NAME, mode: str = None) -> str:
+    mode = (mode or PRINTER_MODE or "auto").lower()
+
+    methods = []
+    if mode in ("auto", "bluetooth") and (mode == "bluetooth" or BT_COM_PORT or BT_MAC):
+        methods.append(("Bluetooth", lambda: print_receipt_bluetooth(payload)))
+    if mode in ("auto", "usb"):
+        methods.append(("USB", lambda: print_receipt_usb(payload, printer_name)))
+
+    if not methods:
+        raise Exception(f"No printer method available for mode '{mode}'")
+
+    errors = []
+    for name, fn in methods:
+        try:
+            fn()
+            return name
+        except Exception as e:
+            print(f"{name} print failed: {e}")
+            log_print_error(f"{name} print failed: {e}")
+            errors.append(f"{name}: {e}")
+
+    raise Exception(" | ".join(errors))
+
 
 def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid: float = 0, change: float = 0, sale=None, tx_type="fuel"):
     page.title = "Change"
     page.bgcolor = LIGHT_GRAY
     page.padding = 0
+
+    sidebar = Sidebar(page, auth, active="pos")
 
     def show_snack(msg, color=RED):
         snack = ft.SnackBar(content=ft.Text(msg, color="white"), bgcolor=color, open=True)
@@ -95,37 +250,18 @@ def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid:
     )
     clean_label = raw_label.replace('₱', 'P').strip()
 
-    items_list = []
-    if isinstance(s, dict) and (s.get("fuel_sales") or s.get("oil_sales")):
-        for fs in s.get("fuel_sales", []):
-            fuel_name = (fs.get('fuel_name') or fs.get('name') or "Fuel").split()[0]
-            liters = float(fs.get('liters_sold', 0))
-            total = float(fs.get('total_amount', 0))
-            price = float(fs.get('unit_price') or fs.get('price') or fs.get('price_per_liter') or (total / liters if liters > 0 else 0))
-            items_list.append(f"{fuel_name} {liters:.3f}L x P{price:.2f}")
+    discount_amt = float(tx.get("discount_amount", 0) or 0) if isinstance(tx, dict) else 0.0
+    discount_label = (tx.get("discount_label") or "Discount").replace('₱', 'P') if discount_amt > 0 else ""
+    is_split = isinstance(tx, dict) and tx.get("payment_method") == "split"
+    gcash_part = float(tx.get("gcash_amount", 0) or 0) if is_split else 0.0
+    cash_due = float(tx.get("total", 0) or 0) if isinstance(tx, dict) else 0.0
+    grand_total = float(tx.get("grand_total", cash_due + gcash_part) or 0) if is_split else cash_due
+    subtotal_amt = float(tx.get("subtotal", grand_total + discount_amt) or 0) if discount_amt > 0 else grand_total
 
-        for os_item in s.get("oil_sales", []):
-            p_name = os_item.get('product_name') or f"{os_item.get('brand','')} {os_item.get('name','')}".strip() or "Oil"
-            qty = int(os_item.get('quantity', 1))
-            total = float(os_item.get('total_amount', 0))
-            price = float(os_item.get('unit_price') or os_item.get('price') or (total / qty if qty > 0 else total))
-            items_list.append(f"{p_name} {qty} x P{price:.2f}")
-    elif isinstance(auth, dict) and auth.get("cart") and (auth["cart"].get("fuel_items") or auth["cart"].get("oil_items")):
-        cart = auth.get("cart", {})
-        for fi in cart.get("fuel_items", []):
-            fuel_name = (fi.get("fuel_name") or "Fuel").split()[0]
-            liters = float(fi.get("liters_sold", 0))
-            total = float(fi.get("total", 0))
-            price = float(fi.get("unit_price") or fi.get("price") or (total / liters if liters > 0 else 0))
-            items_list.append(f"{fuel_name} {liters:.3f}L x P{price:.2f}")
-
-        for oi in cart.get("oil_items", []):
-            p_name = oi.get("oil_name", "Oil")
-            qty = int(oi.get("quantity", 1))
-            price = float(oi.get("price", 0))
-            items_list.append(f"{p_name} {qty} x P{price:.2f}")
+    items_list = build_items_list(s, auth)
 
     def on_print(e):
+        print_err = ""
         try:
             payload = {
                 "label": "" if items_list else clean_label,
@@ -133,15 +269,22 @@ def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid:
                 "total": float(tx.get('total', 0) if isinstance(tx, dict) else 0),
                 "paid": paid,
                 "change": change,
-                "items": items_list
+                "items": items_list,
+                "discount": discount_amt,
+                "discount_label": discount_label,
+                "subtotal": subtotal_amt,
+                "gcash": gcash_part,
+                "grand_total": grand_total,
             }
             
-            print_receipt_locally(payload, printer_name="XP-58H")
-            show_snack("Printed successfully", color=GREEN_BUTTON)
+            method = print_receipt_locally(payload, printer_name=PRINTER_NAME)
+            show_snack(f"Printed successfully ({method})", color=GREEN_BUTTON)
             return
 
         except Exception as err:
             print(f"Local printer failed, falling back to PDF download: {err}")
+            print_err = str(err)
+            log_print_error(f"Local printer failed, falling back to PDF: {err}")
 
         if not sale:
             show_snack("Printer unavailable & no sale data found for PDF", color=RED)
@@ -152,7 +295,8 @@ def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid:
             receipt_no = ref_no or f"TEMP-{sale_id}"
             
             path = save_receipt_pdf(auth, sale_id, receipt_no, tx_type)
-            show_snack(f"Printer offline - Receipt saved to {path}", color=GREEN_BUTTON)
+            reason = f" ({print_err[:90]})" if print_err else ""
+            show_snack(f"Printer failed{reason} - Receipt saved to {path}", color=GREEN_BUTTON)
         except Exception as pdf_err:
             show_snack(f"Failed to generate PDF: {pdf_err}", color=RED)
 
@@ -164,22 +308,29 @@ def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid:
 
     display_text = ", ".join(items_list) if items_list else f"{clean_label} {clean_details}".strip()
 
+    extra_rows = []
+    if discount_amt > 0:
+        extra_rows.append(ft.Text(f"Subtotal: ₱{subtotal_amt:.2f}", size=17))
+        extra_rows.append(ft.Text(f"{discount_label}: -₱{discount_amt:.2f}", size=17, weight=ft.FontWeight.BOLD, color=GREEN_BUTTON))
+    if is_split:
+        extra_rows.append(ft.Text(f"GCash: ₱{gcash_part:.2f}", size=17, color="#007CFF"))
+
     header = ft.Container(
         bgcolor=RED, height=100, padding=20,
         content=ft.Row(
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Text("GAStoKITA", size=28, weight=ft.FontWeight.BOLD, color="white"),
+                ft.Row(spacing=10, controls=[
+                    sidebar.menu_button(),
+                    ft.Text("GAStoKITA", size=28, weight=ft.FontWeight.BOLD, color="white")
+                ]),
                 ft.Row(spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                     ft.Text("U-Fuel", size=28, weight=ft.FontWeight.BOLD, color="white"),
                     ft.Container(width=70, height=70, bgcolor="white", border_radius=12,
-                                 alignment=ft.Alignment(0, 0),
-                                 content=ft.Image(src="u-fuel_logo.jpg", fit=ft.BoxFit.CONTAIN)),
-                ]),
-            ],
-        ),
-    )
+                        content=ft.Image(src="u-fuel_logo.jpg", fit=ft.BoxFit.CONTAIN))
+                ])
+            ]))
 
     footer = ft.Container(height=80, bgcolor=RED)
 
@@ -197,9 +348,10 @@ def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid:
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         spacing=5,
                         controls=[
-                            ft.Text(display_text, size=12, color="black", text_align=ft.TextAlign.CENTER, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
-                            ft.Text(f"Paid: ₱{paid:.2f}", size=14),
-                            ft.Text(f"Due: ₱{float(tx.get('total',0)):.2f}" if tx else "", size=14),
+                            ft.Text(display_text, size=17, color="black", text_align=ft.TextAlign.CENTER, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                            *extra_rows,
+                            ft.Text(f"Paid: ₱{paid:.2f}", size=17),
+                            ft.Text(f"{'Cash due' if is_split else 'Due'}: ₱{float(tx.get('total',0)):.2f}" if tx else "", size=17),
                         ]
                     )
                 ),
@@ -238,4 +390,4 @@ def build_change_page(page: ft.Page, auth: dict, transaction: dict = None, paid:
 
     body_content = ft.Container(expand=True, bgcolor=ft.Colors.WHITE, alignment=ft.Alignment(0, 0), content=change_dialog)
 
-    return ft.Column(spacing=0, expand=True, controls=[header, body_content, footer])
+    return sidebar.wrap(ft.Column(spacing=0, expand=True, controls=[header, body_content, footer]))

@@ -1,14 +1,35 @@
 import flet as ft
-from pages.api_client import get_attendant_names, DEFAULT_ATTENDANTS
+from pages.sidebar import Sidebar
+from pages.c_api_client import get_attendant_names, auto_login_clock_in, get_attendance_summary, DEFAULT_ATTENDANTS
+from pages.notifications import start_low_stock_notifier
+from pages.select_multi import resolve_image_url
 
-RED = "#A61E22"
+RED = "#8B0000"
 LIGHT_GRAY = "#E9E9E9"
-TEXT_WHITE  = "#FFFFFF"
+
+def get_clocked_in_attendant_cards(auth: dict) -> list:
+    all_names = get_attendant_names(auth) or DEFAULT_ATTENDANTS
+    try:
+        summary = get_attendance_summary(auth) or {}
+        clocked_in = {}
+        for a in summary.get("active_attendants", []):
+            key = str(a.get("attendant_name", "")).strip().lower()
+            clocked_in[key] = a.get("image_url")
+    except Exception as ex:
+        print(f"[select_pa] attendance lookup failed, showing all attendants: {ex}")
+        return [{"name": n, "image_url": None} for n in all_names]
+    return [
+        {"name": n, "image_url": clocked_in[str(n).strip().lower()]}
+        for n in all_names if str(n).strip().lower() in clocked_in
+    ]
 
 def pa_selection(page: ft.Page, auth: dict):
     page.title = "Select Pump Attendant"
     page.bgcolor = LIGHT_GRAY
     page.padding = 0
+
+    sidebar = Sidebar(page, auth, active="pos")
+    start_low_stock_notifier(auth)
 
     if not auth.get("access_token") and not auth.get("token"):
         print("[WARN] No token in auth, user might not be logged in")
@@ -21,29 +42,14 @@ def pa_selection(page: ft.Page, auth: dict):
         page.add(build_multi_page(page, auth))
         page.update()
 
-    async def go_logout(e):
-        await page.shared_preferences.remove("gastokita.auth_token")
-        await page.shared_preferences.remove("gastokita.user_json")
-        auth.clear()
-        auth.update({"token": None, "role": None, "user": None})
-        page.controls.clear()
-        from app import main as app_main
-        await app_main(page)
-        page.update()
-
-    def go_history(e):
-        from pages.c_history import cashier_history
-        page.controls.clear()
-        page.add(cashier_history(page, auth))
-        page.update()
-
     header = ft.Container(
         bgcolor=RED, height=100, padding=20,
         content=ft.Row(
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Column(spacing=10, controls=[
+                ft.Row(spacing=10, controls=[
+                    sidebar.menu_button(),
                     ft.Text("Cashier", size=28, weight=ft.FontWeight.BOLD, color="white")
                 ]),
                 ft.Row(spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
@@ -57,37 +63,20 @@ def pa_selection(page: ft.Page, auth: dict):
         height=80,
         bgcolor=RED,
         padding=ft.Padding.symmetric(vertical=14, horizontal=24),
-        content=ft.Row(
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[
-                ft.Container(
-                    content=ft.Row([
-                        ft.Icon(ft.Icons.HISTORY, color=TEXT_WHITE, size=16),
-                        ft.Text("HISTORY", color=TEXT_WHITE, size=13, weight=ft.FontWeight.BOLD)
-                    ], spacing=6),
-                    bgcolor="#6B6B6B",
-                    border_radius=6,
-                    padding=ft.Padding.symmetric(vertical=8, horizontal=14),
-                    ink=True,
-                    on_click=go_history
-                ),
-                ft.Container(
-                    content=ft.Row([
-                        ft.Icon(ft.Icons.LOGOUT, color=TEXT_WHITE, size=16),
-                        ft.Text("LOGOUT", color=TEXT_WHITE, size=13, weight=ft.FontWeight.BOLD)
-                    ], spacing=6),
-                    bgcolor="#6B6B6B",
-                    border_radius=6,
-                    padding=ft.Padding.symmetric(vertical=8, horizontal=14),
-                    ink=True,
-                    on_click=go_logout
-                )
-            ]
-        )
     )
 
-    def card(title, handler):
+    def attendant_photo(image_url):
+        icon = ft.Icon(ft.Icons.PERSON, size=80, color=RED)
+        img_url = resolve_image_url(image_url)
+        if not img_url:
+            return icon
+        return ft.Image(
+            src=img_url, fit=ft.BoxFit.COVER, expand=True,
+            error_content=icon,
+        )
+
+    def card(att: dict, handler):
+        title = att["name"]
         is_selected = auth.get("selected_attendant") == title
         return ft.Container(
             width=240, height=240, bgcolor=RED,
@@ -99,22 +88,42 @@ def pa_selection(page: ft.Page, auth: dict):
                 controls=[
                     ft.Container(expand=True, bgcolor="white", border_radius=18,
                         alignment=ft.Alignment(0,0),
-                        content=ft.Icon(ft.Icons.PERSON, size=80, color=RED)),
+                        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                        content=attendant_photo(att.get("image_url"))),
                     ft.Text(title, size=22, weight=ft.FontWeight.BOLD, color="white", text_align=ft.TextAlign.CENTER),
                 ]))
 
-    attendants = get_attendant_names(auth)
-
     def make_handler(name):
         return lambda e: select_attendant(name)
+
+    def empty_state():
+        return ft.Column(
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=8,
+            controls=[
+                ft.Icon(ft.Icons.PERSON_OFF, size=64, color="#999999"),
+                ft.Text("No attendants are clocked in", size=22, weight=ft.FontWeight.BOLD, color="#333333"),
+            ])
 
     cards_wrap = ft.Row(
         wrap=True,
         spacing=50,
         run_spacing=30,
         alignment=ft.MainAxisAlignment.CENTER,
-        controls=[card(name, make_handler(name)) for name in attendants]
+        controls=[]
     )
+
+    def render_cards():
+        attendants = get_clocked_in_attendant_cards(auth)
+        names = [a["name"] for a in attendants]
+        if auth.get("selected_attendant") not in names:
+            auth.pop("selected_attendant", None)
+        if attendants:
+            cards_wrap.controls = [card(a, make_handler(a["name"])) for a in attendants]
+        else:
+            cards_wrap.controls = [empty_state()]
+
+    render_cards()
 
     body = ft.Container(
         expand=True, bgcolor="white", alignment=ft.Alignment(0,0),
@@ -124,8 +133,15 @@ def pa_selection(page: ft.Page, auth: dict):
             spacing=10,
             controls=[
                 ft.Container(height=20),
-                ft.Container(content=cards_wrap, padding=20, alignment=ft.Alignment(0, 0))
+                ft.Container(content=cards_wrap, padding=20, alignment=ft.Alignment(0, 0)),
             ]
         ))
 
-    return ft.Column(spacing=0, expand=True, controls=[header, body, footer])
+    def _auto_clock_in():
+        if auto_login_clock_in(auth, notes="System Login Auto Clock-In"):
+            auth["auto_clock_in_done"] = True
+
+    if not auth.get("auto_clock_in_done") and not auth.get("clocked_out_manually"):
+        page.run_thread(_auto_clock_in)
+
+    return sidebar.wrap(ft.Column(spacing=0, expand=True, controls=[header, body, footer]))
