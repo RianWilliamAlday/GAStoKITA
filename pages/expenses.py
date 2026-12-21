@@ -1,15 +1,14 @@
 import flet as ft
 from datetime import datetime, date, timedelta
-import time
 from pages.api_client import (
-        get_unified_expenses,get_expenses_summary,create_operational_expense,
-        delete_operational_expense,
-    )
+    get_unified_expenses,
+    create_operational_expense,
+    delete_operational_expense,
+)
 
 DARK_RED = "#8B0000"
 MED_RED = "#A00000"
 LIGHT_GRAY = "#E9E9E9"
-CARD_GRAY = "#D9D9D9"
 WHITE = "#FFFFFF"
 TEXT_DARK = "#1A1A1A"
 TEXT_WHITE = "#FFFFFF"
@@ -25,6 +24,7 @@ def expenses_page(page: ft.Page, auth: dict):
     page.theme = ft.Theme(color_scheme_seed=DARK_RED)
 
     expenses_cache = []
+    load_seq = [0]
 
     def show_snack(msg, color=DARK_RED):
         page.snack_bar = ft.SnackBar(content=ft.Text(msg, color="white"), bgcolor=color)
@@ -147,7 +147,7 @@ def expenses_page(page: ft.Page, auth: dict):
         elif v == "yearly":
             from_date.value = today.replace(month=1, day=1).strftime("%Y-%m-%d")
             to_date.value = today.strftime("%Y-%m-%d")
-        else:  # all
+        else:
             from_date.value = ""
             to_date.value = ""
             from_datepicker.value = None
@@ -214,8 +214,8 @@ def expenses_page(page: ft.Page, auth: dict):
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
         )
 
-    columns = ["Date & Time", "Source", "Category", "Description", "Supplier", "Amount", "Recorded By", "Actions"]
-    col_widths = [140, 120, 150, 240, 130, 110, 110, 80]
+    columns = ["Date & Time", "Source", "Category", "Description", "Amount", "Recorded By", "Actions"]
+    col_widths = [140, 120, 150, 280, 110, 120, 80]
 
     def header_cell(text, width):
         return ft.Container(
@@ -323,10 +323,9 @@ def expenses_page(page: ft.Page, auth: dict):
                         ),
                         data_cell(item.get("category", ""), col_widths[2], bold=True),
                         data_cell(item.get("description", ""), col_widths[3]),
-                        data_cell(item.get("supplier") or "—", col_widths[4]),
-                        data_cell(f"₱{item.get('amount', 0):,.2f}", col_widths[5], bold=True, color=DARK_RED),
-                        data_cell(item.get("recorded_by", "System"), col_widths[6]),
-                        ft.Container(content=del_btn, width=col_widths[7], alignment=ft.Alignment.CENTER),
+                        data_cell(f"₱{item.get('amount', 0):,.2f}", col_widths[4], bold=True, color=DARK_RED),
+                        data_cell(item.get("recorded_by", "System"), col_widths[5]),
+                        ft.Container(content=del_btn, width=col_widths[6], alignment=ft.Alignment.CENTER),
                     ],
                     spacing=0,
                 ),
@@ -351,30 +350,85 @@ def expenses_page(page: ft.Page, auth: dict):
             pass
 
     def load_backend_data():
+        load_seq[0] += 1
+        my_seq = load_seq[0]
+        sd = from_date.value.strip() if from_date.value else None
+        ed = to_date.value.strip() if to_date.value else None
+
         def bg():
-            time.sleep(0.05)
-            sd = from_date.value.strip() if from_date.value else None
-            ed = to_date.value.strip() if to_date.value else None
-
-            expenses = get_unified_expenses(auth, start_date=sd, end_date=ed)
-            summary_data = get_expenses_summary(auth, start_date=sd, end_date=ed)
-
             nonlocal expenses_cache
-            expenses_cache = expenses
+            try:
+                raw = get_unified_expenses(auth, start_date=None, end_date=None) or []
 
-            summary = summary_data.get("summary", {})
-            total_exp_text.value = f"₱{summary.get('total_expenses', 0.0):,.2f}"
-            op_exp_text.value = f"₱{summary.get('operational_expenses', 0.0):,.2f}"
-            fuel_exp_text.value = f"₱{summary.get('fuel_restock_expenses', 0.0):,.2f}"
-            oil_exp_text.value = f"₱{summary.get('oil_restock_expenses', 0.0):,.2f}"
+                def in_range(item):
+                    d = str(item.get("expense_date", ""))[:10]
+                    if sd and d < sd:
+                        return False
+                    if ed and d > ed:
+                        return False
+                    return True
 
-            render_ui_data()
+                result = [x for x in raw if in_range(x)]
+                result.sort(key=lambda x: str(x.get("expense_date", "")), reverse=True)
+
+                if my_seq != load_seq[0]:
+                    return
+
+                expenses_cache = result
+                total = op = fuel = oil = 0.0
+                for x in result:
+                    amt = float(x.get("amount", 0) or 0)
+                    stype = x.get("source_type")
+                    total += amt
+                    if stype == "fuel_restock":
+                        fuel += amt
+                    elif stype == "oil_restock":
+                        oil += amt
+                    else:
+                        op += amt
+
+                total_exp_text.value = f"₱{total:,.2f}"
+                op_exp_text.value = f"₱{op:,.2f}"
+                fuel_exp_text.value = f"₱{fuel:,.2f}"
+                oil_exp_text.value = f"₱{oil:,.2f}"
+
+                render_ui_data()
+            except Exception as ex:
+                show_snack(f"Failed to load expenses: {ex}", DARK_RED)
 
         page.run_thread(bg)
 
     type_dropdown.on_change = lambda e: render_ui_data()
 
     def open_add_expense_dialog(e):
+        now = datetime.now()
+        selected_date = [now.date()]
+
+        date_field = ft.TextField(
+            label="Expense Date",
+            value=now.strftime("%Y-%m-%d"),
+            read_only=True,
+            width=300,
+            suffix=ft.IconButton(
+                icon=ft.Icons.CALENDAR_MONTH,
+                icon_size=18,
+                icon_color=DARK_RED,
+                on_click=lambda _: setattr(expense_datepicker, "open", True) or page.update(),
+            ),
+            on_click=lambda _: setattr(expense_datepicker, "open", True) or page.update(),
+        )
+
+        def handle_exp_date_change(e):
+            if expense_datepicker.value:
+                val = expense_datepicker.value
+                selected_date[0] = val.date() if isinstance(val, datetime) else val
+                date_field.value = selected_date[0].strftime("%Y-%m-%d")
+                date_field.update()
+
+        expense_datepicker = ft.DatePicker(value=now, on_change=handle_exp_date_change)
+        page.overlay.append(expense_datepicker)
+        page.update()
+
         category_field = ft.DropdownM2(
             label="Category",
             width=300,
@@ -410,6 +464,9 @@ def expenses_page(page: ft.Page, auth: dict):
                     err_text.update()
                     return
 
+                current_time = datetime.now().time()
+                exp_datetime = datetime.combine(selected_date[0], current_time).isoformat()
+
                 def bg():
                     try:
                         create_operational_expense(
@@ -417,6 +474,7 @@ def expenses_page(page: ft.Page, auth: dict):
                             category=category_field.value,
                             amount=amt,
                             description=desc_field.value or category_field.value,
+                            expense_date=exp_datetime,
                         )
                         page.pop_dialog()
                         show_snack(f"Added operational expense: ₱{amt:,.2f}", GREEN_SUCCESS)
@@ -436,7 +494,7 @@ def expenses_page(page: ft.Page, auth: dict):
             content=ft.Column(
                 tight=True,
                 spacing=12,
-                controls=[category_field, amount_field, desc_field, err_text],
+                controls=[category_field, amount_field, date_field, desc_field, err_text],
             ),
             actions=[
                 ft.TextButton("Cancel", on_click=lambda e: page.pop_dialog()),
@@ -461,10 +519,10 @@ def expenses_page(page: ft.Page, auth: dict):
     )
 
     def go_dashboard(e):
-            from pages.admin_dashboard import dashboard_page
-            page.controls.clear()
-            page.add(dashboard_page(page, auth))
-            page.update()
+        from pages.admin_dashboard import dashboard_page
+        page.controls.clear()
+        page.add(dashboard_page(page, auth))
+        page.update()
 
     def go_logout(e):
         auth.clear()
@@ -483,12 +541,12 @@ def expenses_page(page: ft.Page, auth: dict):
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
         bgcolor=DARK_RED, padding=ft.Padding.symmetric(vertical=18, horizontal=24),
     )
-    
+
     footer = ft.Container(
         content=ft.Row([
             ft.Container(content=ft.Row([ft.Icon(ft.Icons.LOGOUT, color=WHITE, size=16), ft.Text("LOGOUT", color=WHITE, size=13, weight=ft.FontWeight.BOLD)], spacing=6), bgcolor="#6B6B6B", border_radius=6, padding=ft.Padding.symmetric(vertical=8, horizontal=14), ink=True, on_click=go_logout),
             ft.Text("GAStoKITA", color=WHITE, size=12),
-            ft.Row([ft.Icon(ft.Icons.PERSON_OUTLINE, color=WHITE, size=18), ft.Text(auth.get("name","ADMIN"), color=WHITE, size=13, weight=ft.FontWeight.BOLD)], spacing=4),
+            ft.Row([ft.Icon(ft.Icons.PERSON_OUTLINE, color=WHITE, size=18), ft.Text(auth.get("name", "ADMIN"), color=WHITE, size=13, weight=ft.FontWeight.BOLD)], spacing=4),
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         bgcolor=DARK_RED, padding=ft.Padding.symmetric(vertical=14, horizontal=24),
     )

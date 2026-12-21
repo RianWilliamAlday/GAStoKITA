@@ -1,6 +1,7 @@
 import flet as ft
-import threading, os, asyncio
-from pages.api_client import (get_low_stock, get_revenue_summary) 
+import threading, asyncio
+from pages.api_client import (get_low_stock) 
+from pages.notifications import start_low_stock_notifier
 
 DARK_RED    = "#8B0000"
 MED_RED     = "#A00000"
@@ -13,8 +14,6 @@ TEXT_DARK   = "#1A1A1A"
 TEXT_WHITE  = "#FFFFFF"
 BODY_BG     = "#C0C0C0"
 DARK_GREEN  = "#2E7D32"
-
-BASE_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 
 def animated_fuel_stat_card(page: ft.Page, auth: dict):
     fuel_name = ft.Text("Loading...", color=TEXT_WHITE, size=11, weight=ft.FontWeight.BOLD)
@@ -247,6 +246,8 @@ def dashboard_page(page: ft.Page, auth: dict):
     page.padding = 0
     page.theme = ft.Theme(color_scheme_seed=DARK_RED)
 
+    start_low_stock_notifier(auth)
+
     def show_snack(msg, color=DARK_RED):
         page.snack_bar = ft.SnackBar(content=ft.Text(msg, color="white"), bgcolor=color)
         page.snack_bar.open = True
@@ -281,10 +282,6 @@ def dashboard_page(page: ft.Page, auth: dict):
         page.controls.clear()
         page.add(history_page(page, auth))
 
-    def open_optimization(e):
-        from pages.optimization import optimization_page
-        page.controls.clear()
-        page.add(optimization_page(page, auth))
 
     def open_expenses(e):
         from pages.expenses import expenses_page
@@ -296,16 +293,10 @@ def dashboard_page(page: ft.Page, auth: dict):
         page.controls.clear()
         page.add(employees_page(page, auth))
 
-    def stat_card(icon, title, value, period_label="daily", show_progress=False, progress_value=0.5, sub_label="", dropdowns=None):
-        top_left = None
-        if dropdowns:
-            top_left = ft.Row([
-                ft.Container(ft.Icon(icon, color=TEXT_WHITE, size=20), bgcolor=MED_RED, border_radius=6, padding=6),
-            ], spacing=8)
-        else:
-            top_left = ft.Container(ft.Icon(icon, color=TEXT_WHITE, size=22), bgcolor=MED_RED, border_radius=6, padding=6)
-            card_header = ft.Row([top_left, ft.Row([ft.Text(period_label, color=TEXT_WHITE, size=11), ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN, color=TEXT_WHITE, size=14)], spacing=0)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
-            return ft.Container(content=ft.Column([card_header, ft.Text(title, color=TEXT_WHITE, size=13, weight=ft.FontWeight.BOLD), ft.Text(value, color=TEXT_WHITE, size=22, weight=ft.FontWeight.BOLD)], spacing=6), bgcolor=DARK_RED, border_radius=10, padding=14, expand=True)
+    def open_attendance(e):
+        from pages.a_attendance import build_admin_attendance_page
+        page.controls.clear()
+        page.add(build_admin_attendance_page(page, auth))
 
     header = ft.Container(
         content=ft.Row([
@@ -327,9 +318,9 @@ def dashboard_page(page: ft.Page, auth: dict):
         action_button("View Analytics", on_click=go_analytics),
         action_button("View Inventory", on_click=go_inventory),
         action_button("Transaction History", on_click=go_history),
-        action_button("Inventory Optimization", on_click=open_optimization),
         action_button("Expenses", on_click=open_expenses),
         action_button("Manage Employees", on_click=open_employees),
+        action_button("View Attendance", on_click=open_attendance),
     ], spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
 
     quick_actions_col = ft.Column([
