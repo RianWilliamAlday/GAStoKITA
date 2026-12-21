@@ -7,20 +7,8 @@ from dotenv import load_dotenv
 from sqlmodel import SQLModel, Field, create_engine, Session, select, Relationship, JSON
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")
-load_dotenv(PROJECT_ROOT / "backend" / ".env")
-DATABASE_URL = os.getenv("DATABASE")
 
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-
-engine = create_engine(
-    DATABASE_URL, 
-    echo=False, 
-    pool_pre_ping=True,
-    pool_size=10, 
-    max_overflow=20
-)
+engine = create_engine("sqlite:///gastokita.db", echo=False)
 
 class UserRole(str, Enum):
     ADMIN = "ADMIN"
@@ -78,7 +66,7 @@ class RestockLog(SQLModel, table=True):
     liters_added: float
     cost: float
     supplier: Optional[str] = None
-    restocked_by: str
+    restocked_by: Optional[int] = Field(default=None, foreign_key="user.id")
     restocked_at: datetime = Field(default_factory=datetime.now)
 
 class Sale(SQLModel, table=True):
@@ -101,6 +89,8 @@ class Sale(SQLModel, table=True):
     recorded_by_user: Optional[User] = Relationship()
     fuel: Optional[Fuel] = Relationship()
     transaction_ref: Optional[str] = Field(default=None, index=True)
+    gcash_amount: float = Field(default=0.0)
+    discount_amount: float = Field(default=0.0)
 
 class OilProduct(SQLModel, table=True):
     __tablename__ = "oil_product"
@@ -144,6 +134,8 @@ class OilSale(SQLModel, table=True):
     sold_by: Optional[int] = Field(default=None, foreign_key="user.id")
     attendant_name: Optional[str] = None
     transaction_ref: Optional[str] = Field(default=None, index=True)
+    gcash_amount: float = Field(default=0.0)
+    discount_amount: float = Field(default=0.0)
 
 class Expense(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -163,6 +155,11 @@ class Attendant(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
     deactivated_at: Optional[datetime] = None
+    username: Optional[str] = Field(default=None, index=True, unique=True)
+    password_hash: Optional[str] = Field(default=None)
+    device_id: Optional[str] = Field(default=None, index=True, unique=True)
+    device_registered_at: Optional[datetime] = None
+    image_url: Optional[str] = None
 
 class AICache(SQLModel, table=True):
     __tablename__ = "ai_cache"
@@ -172,8 +169,51 @@ class AICache(SQLModel, table=True):
     response_json: dict = Field(default={}, sa_type=JSON)
     created_at: datetime = Field(default_factory=datetime.now)
 
+class Attendance(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    attendant_id: Optional[int] = Field(foreign_key="attendant.id")
+    user_id: Optional[int] = Field(default=None, foreign_key="user.id")
+    clock_in: datetime
+    clock_out: Optional[datetime] = None
+    hours_worked: Optional[float] = None
+    notes: Optional[str] = None
+    date: date
+
+class DipstickSyncLog(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    fuel_id: int = Field(foreign_key="fuel.id", index=True)
+    fuel_name: str
+    input_cm: int
+    old_liters: float
+    new_liters: float
+    difference: float
+    target_batch_id: Optional[int] = None
+    synced_by: Optional[str] = None
+    synced_at: datetime = Field(default_factory=datetime.now)
+
+def _add_missing_columns():
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(attendant)")}
+        if not cols:
+            return
+        if "username" not in cols:
+            conn.exec_driver_sql("ALTER TABLE attendant ADD COLUMN username VARCHAR")
+        if "password_hash" not in cols:
+            conn.exec_driver_sql("ALTER TABLE attendant ADD COLUMN password_hash VARCHAR")
+        if "device_id" not in cols:
+            conn.exec_driver_sql("ALTER TABLE attendant ADD COLUMN device_id VARCHAR")
+        if "device_registered_at" not in cols:
+            conn.exec_driver_sql("ALTER TABLE attendant ADD COLUMN device_registered_at DATETIME")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_attendant_username ON attendant (username)"
+        )
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_attendant_device_id ON attendant (device_id)"
+        )
+
 def create_db_and_tables():
     SQLModel.metadata.create_all(engine)
+    _add_missing_columns()
 
 def get_session():
     with Session(engine) as session:

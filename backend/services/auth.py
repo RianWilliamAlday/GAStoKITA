@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlmodel import Session, select
-from ..db.database import get_session, User, UserRole
+from db.database import get_session, User, UserRole
 import os
 
 SECRET_KEY = os.getenv("JWT_SECRET", "BACKUP_SECRET_KEY")
