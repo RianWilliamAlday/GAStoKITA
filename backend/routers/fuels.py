@@ -1,11 +1,10 @@
-from urllib import request
-from ..services.auth import get_current_user, User
+from services.auth import get_current_user, User, require_admin
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select
-from ..db.database import get_session, Fuel, RestockLog, FuelBatch, FuelSaleBatch
-from ..models.schemas import FuelTypeResponse, PriceUpdate, RestockRequest, ThresholdUpdate, FuelBatchResponse
-from ..services.dipstick import get_closest_dipstick_reading
-from ..db.data import DIPSTICK_DATA
+from db.database import get_session, Fuel, RestockLog, FuelBatch, FuelSaleBatch, DipstickSyncLog
+from models.schemas import FuelTypeResponse, PriceUpdate, RestockRequest, ThresholdUpdate, FuelBatchResponse
+from services.dipstick import get_closest_dipstick_reading
+from db.data import DIPSTICK_DATA
 from datetime import datetime
 from typing import List
 
@@ -26,9 +25,7 @@ def get_current_fifo_price(session: Session, fuel_id: int) -> float:
     return fuel.price if fuel else 0.0
 
 def ensure_initial_batch(session: Session, fuel: Fuel):
-    """Create initial batch from existing stock if no batches exist (migration)"""
     existing = session.exec(select(FuelBatch).where(FuelBatch.fuel_id == fuel.id)).first()
-    current_user: User = Depends(get_current_user)
     if not existing and fuel.actual_liters > 0:
         batch = FuelBatch(
             fuel_id=fuel.id,
@@ -37,7 +34,7 @@ def ensure_initial_batch(session: Session, fuel: Fuel):
             cost_per_liter=fuel.price * 0.8,
             selling_price=fuel.price,
             supplier="Initial Stock",
-            restocked_by=current_user.id,
+            restocked_by="system",
             restocked_at=fuel.last_restocked or datetime.now()
         )
         session.add(batch)
@@ -116,12 +113,7 @@ def get_fifo_price(fuel_id: int, session: Session = Depends(get_session)):
     }
 
 @router.post("/{fuel_id}/restock")
-def restock_fuel(fuel_id: int, data: RestockRequest, session: Session = Depends(get_session)):
-    """
-    FIFO Restock: Creates a new batch at new selling_price.
-    Current selling price stays at old batch price until old stock depleted.
-    Example: 4kL at 60 remaining, restock 4kL at 75 -> price stays 60 until first 4kL sold.
-    """
+def restock_fuel(fuel_id: int, data: RestockRequest, session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
     fuel = session.get(Fuel, fuel_id)
     if not fuel: raise HTTPException(404, "Fuel type not found")
     if data.liters_added <= 0: raise HTTPException(400, "Liters added must be positive")
@@ -129,10 +121,12 @@ def restock_fuel(fuel_id: int, data: RestockRequest, session: Session = Depends(
         raise HTTPException(400, f"Exceeds tank capacity. Only {fuel.tank_capacity - fuel.actual_liters:.2f}L space left")
     if data.selling_price <= 0:
         raise HTTPException(400, "Selling price must be positive")
+    if data.cost < 0:
+        raise HTTPException(400, "Cost per liter cannot be negative")
     ensure_initial_batch(session, fuel)
-    current_user: User = Depends(get_current_user)
 
-    cost_per_liter = data.cost / data.liters_added if data.liters_added > 0 else 0
+    cost_per_liter = data.cost
+    total_cost = round(cost_per_liter * data.liters_added, 2)
 
     batch = FuelBatch(
         fuel_id=fuel.id,
@@ -150,7 +144,7 @@ def restock_fuel(fuel_id: int, data: RestockRequest, session: Session = Depends(
     fuel.last_restocked = datetime.now()
     session.add(fuel)
 
-    log = RestockLog(fuel_id=fuel.id, liters_added=data.liters_added, cost=data.cost, supplier=data.supplier, restocked_by="admin")
+    log = RestockLog(fuel_id=fuel.id, liters_added=data.liters_added, cost=total_cost, supplier=data.supplier, restocked_by=current_user.id)
     session.add(log)
     session.commit()
     session.refresh(fuel)
@@ -168,6 +162,8 @@ def restock_fuel(fuel_id: int, data: RestockRequest, session: Session = Depends(
         "message": f"Restocked {data.liters_added}L of {fuel.name} at ₱{data.selling_price}/L (FIFO)",
         "fuel_id": fuel.id,
         "new_batch": {"id": batch.id, "liters": batch.liters_initial, "selling_price": batch.selling_price, "cost_per_liter": batch.cost_per_liter},
+        "cost_per_liter": cost_per_liter,
+        "total_cost": total_cost,
         "current_fifo_price": current_fifo_price,
         "old_price_still_active": current_fifo_price != data.selling_price,
         "explanation": f"Old stock at ₱{current_fifo_price}/L will sell first. New batch at ₱{data.selling_price}/L queued." if current_fifo_price != data.selling_price else f"New price ₱{data.selling_price}/L is now active (no old stock).",
@@ -178,7 +174,7 @@ def restock_fuel(fuel_id: int, data: RestockRequest, session: Session = Depends(
         "active_batches": len(batches)
     }
 
-@router.patch("/{fuel_id}/threshold")
+@router.patch("/{fuel_id}/threshold", dependencies=[Depends(require_admin)])
 def update_threshold(fuel_id: int, data: ThresholdUpdate, session: Session = Depends(get_session)):
     fuel = session.get(Fuel, fuel_id)
     if not fuel: raise HTTPException(404, "Fuel not found")
@@ -186,12 +182,8 @@ def update_threshold(fuel_id: int, data: ThresholdUpdate, session: Session = Dep
     fuel.threshold = data.threshold; session.add(fuel); session.commit()
     return {"message": "Threshold updated", "new_threshold": fuel.threshold}
 
-@router.patch("/{fuel_id}/price")
+@router.patch("/{fuel_id}/price", dependencies=[Depends(require_admin)])
 def update_price(fuel_id: int, data: PriceUpdate, session: Session = Depends(get_session)):
-    """
-    Manual price override: updates the current FIFO batch (oldest active) price.
-    If you want to change future batch price, use restock with new selling_price instead.
-    """
     fuel = session.get(Fuel, fuel_id)
     if not fuel: raise HTTPException(404, "Fuel not found")
     if data.price <= 0: raise HTTPException(400, "Price must be positive")
@@ -211,30 +203,97 @@ def update_price(fuel_id: int, data: PriceUpdate, session: Session = Depends(get
     return {"id": fuel.id, "new_price": data.price, "message": message}
 
 @router.post("/{fuel_id}/sync-dipstick")
-def sync_from_dipstick(fuel_id: int, cm: int = Query(..., ge=0), session: Session = Depends(get_session)):
+def sync_from_dipstick(
+    fuel_id: int,
+    cm: int = Query(..., ge=0),
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
     fuel = session.get(Fuel, fuel_id)
-    if cm not in DIPSTICK_DATA: raise HTTPException(400, "Invalid reading")
-    new_l = DIPSTICK_DATA[cm]; old_l = fuel.actual_liters
-    diff = new_l - old_l
+    if not fuel:
+        raise HTTPException(404, "Fuel not found")
+    if cm not in DIPSTICK_DATA:
+        raise HTTPException(400, "Invalid reading")
+
+    new_l = DIPSTICK_DATA[cm]
+    old_l = fuel.actual_liters
+    diff = round(new_l - old_l, 2)
+    target_batch_id = None
+
     if diff > 0:
         ensure_initial_batch(session, fuel)
-        batch = FuelBatch(fuel_id=fuel.id, liters_initial=diff, liters_remaining=diff, cost_per_liter=fuel.price*0.8, selling_price=fuel.price, supplier="Dipstick Sync", restocked_by="system")
-        session.add(batch)
+        batches = get_fifo_batches(session, fuel_id)
+        if batches:
+            oldest_batch = batches[0]
+            oldest_batch.liters_remaining = round(oldest_batch.liters_remaining + diff, 2)
+            oldest_batch.liters_initial = round(oldest_batch.liters_initial + diff, 2)
+            session.add(oldest_batch)
+            target_batch_id = oldest_batch.id
+        else:
+            batch = FuelBatch(
+                fuel_id=fuel.id,
+                liters_initial=diff,
+                liters_remaining=diff,
+                cost_per_liter=fuel.price * 0.8,
+                selling_price=fuel.price,
+                supplier="Dipstick Sync",
+                restocked_by=str(current_user.id),
+            )
+            session.add(batch)
+            session.flush()
+            target_batch_id = batch.id
+
     elif diff < 0:
         liters_to_deduct = abs(diff)
         batches = get_fifo_batches(session, fuel_id)
-        for b in batches:
-            if liters_to_deduct <= 0: break
-            take = min(b.liters_remaining, liters_to_deduct)
-            b.liters_remaining -= take
+        if batches:
+            target_batch_id = batches[0].id
+        for batch in batches:
+            if liters_to_deduct <= 0:
+                break
+            take = min(batch.liters_remaining, liters_to_deduct)
+            batch.liters_remaining = round(batch.liters_remaining - take, 2)
             liters_to_deduct -= take
-            session.add(b)
+            session.add(batch)
 
     fuel.actual_liters = new_l
     fuel.last_restocked = datetime.now()
     session.add(fuel)
+
+    sync_log = DipstickSyncLog(
+        fuel_id=fuel.id,
+        fuel_name=fuel.name,
+        input_cm=cm,
+        old_liters=old_l,
+        new_liters=new_l,
+        difference=diff,
+        target_batch_id=target_batch_id,
+        synced_by=getattr(current_user, "name", str(current_user.id)),
+        synced_at=datetime.now(),
+    )
+    session.add(sync_log)
     session.commit()
-    return {"message": f"Synced {fuel.name}", "old_liters": old_l, "new_liters": new_l, "difference": diff}
+    session.refresh(sync_log)
+
+    return {
+        "message": f"Synced {fuel.name}",
+        "log_id": sync_log.id,
+        "target_batch_id": target_batch_id,
+        "old_liters": old_l,
+        "new_liters": new_l,
+        "difference": diff,
+    }
+
+@router.get("/dipstick-logs")
+def get_dipstick_logs(
+    fuel_id: int | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    session: Session = Depends(get_session),
+):
+    q = select(DipstickSyncLog).order_by(DipstickSyncLog.synced_at.desc())
+    if fuel_id is not None:
+        q = q.where(DipstickSyncLog.fuel_id == fuel_id)
+    return session.exec(q.limit(limit)).all()
 
 @router.get("/dipstick")
 def cm_to_liters(cm: int = Query(..., ge=0), fuel_name: str = Query(...), session: Session = Depends(get_session)):

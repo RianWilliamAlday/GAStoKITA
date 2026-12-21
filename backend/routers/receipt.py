@@ -3,9 +3,8 @@ from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import mm
-from escpos.printer import Win32Raw
 import io
-from ..db.database import get_session, Sale, OilSale, Fuel, Pump, OilProduct
+from db.database import get_session, Sale, OilSale, Fuel, Pump, OilProduct
 
 router = APIRouter(prefix="/api/receipts", tags=["receipts"])
 
@@ -20,6 +19,8 @@ def build_pdf_bytes(
     oil_name: str = "Oil",
     single_qty: float = 0.0,
     single_price: float = 0.0,
+    discount: float = 0.0,
+    gcash_amount: float = 0.0,
 ):
     buf = io.BytesIO()
     item_count = len(items) if items else 1
@@ -29,11 +30,11 @@ def build_pdf_bytes(
     y = h - 10 * mm
 
     c.setFont("Helvetica-Bold", 16)
-    c.drawCentredString(w / 2, y, "GASTOKITA")
+    c.drawCentredString(w / 2, y, "U-Fuel")
     y -= 7 * mm
 
     c.setFont("Helvetica", 8)
-    c.drawCentredString(w / 2, y, "U-Fuel Receipt")
+    c.drawCentredString(w / 2, y, "GAStoKITA Receipt")
     y -= 5 * mm
     c.drawCentredString(w / 2, y, "------------------------------")
     y -= 5 * mm
@@ -58,9 +59,20 @@ def build_pdf_bytes(
         c.drawString(5 * mm, y, line1)
         y -= 5 * mm
 
+    if discount > 0:
+        c.drawString(5 * mm, y, f"Subtotal: P{total_amount + discount:.2f}")
+        y -= 5 * mm
+        c.drawString(5 * mm, y, f"Discount: -P{discount:.2f}")
+        y -= 5 * mm
+
     c.drawString(5 * mm, y, f"Due:  P{total_amount:.2f}")
     y -= 5 * mm
-    c.drawString(5 * mm, y, f"Paid: P{amount_paid:.2f}")
+    if gcash_amount > 0:
+        c.drawString(5 * mm, y, f"GCash: P{gcash_amount:.2f}")
+        y -= 5 * mm
+        c.drawString(5 * mm, y, f"Cash:  P{max(amount_paid - gcash_amount, 0):.2f}")
+    else:
+        c.drawString(5 * mm, y, f"Paid: P{amount_paid:.2f}")
     y -= 8 * mm
 
     c.setFont("Helvetica-Bold", 14)
@@ -123,6 +135,8 @@ def get_receipt_pdf(
         total_due = 0.0
         amount_paid = 0.0
         change_given = 0.0
+        discount_total = 0.0
+        gcash_total = 0.0
 
         for s_obj, f_name, p_name in fuel_sales:
             clean_fuel = (
@@ -138,6 +152,8 @@ def get_receipt_pdf(
             items.append(f"{clean_fuel} {liters:.3f}L x P{price:.2f}")
 
             total_due += s_obj.total_amount
+            discount_total += float(getattr(s_obj, "discount_amount", 0) or 0)
+            gcash_total += float(getattr(s_obj, "gcash_amount", 0) or 0)
             amount_paid = max(amount_paid, s_obj.amount_paid)
             change_given = max(change_given, s_obj.change_given)
 
@@ -153,6 +169,8 @@ def get_receipt_pdf(
             items.append(f"{p_label} {qty} x P{price:.2f}")
 
             total_due += o_obj.total_amount
+            discount_total += float(getattr(o_obj, "discount_amount", 0) or 0)
+            gcash_total += float(getattr(o_obj, "gcash_amount", 0) or 0)
             amount_paid = max(amount_paid, o_obj.amount_paid)
             change_given = max(change_given, o_obj.change_given)
 
@@ -162,6 +180,8 @@ def get_receipt_pdf(
             change_given=change_given,
             sale_type="multi",
             items=items,
+            discount=round(discount_total, 2),
+            gcash_amount=round(gcash_total, 2),
         )
 
     elif sale_type == "fuel":
@@ -189,6 +209,8 @@ def get_receipt_pdf(
             pump_name=pump_name,
             single_qty=float(sale_obj.liters_sold),
             single_price=float(sale_obj.price_per_liter),
+            discount=float(getattr(sale_obj, "discount_amount", 0) or 0),
+            gcash_amount=float(getattr(sale_obj, "gcash_amount", 0) or 0),
         )
 
     else:
@@ -217,6 +239,8 @@ def get_receipt_pdf(
             oil_name=product_name,
             single_qty=float(sale_obj.quantity),
             single_price=float(sale_obj.price_per_unit),
+            discount=float(getattr(sale_obj, "discount_amount", 0) or 0),
+            gcash_amount=float(getattr(sale_obj, "gcash_amount", 0) or 0),
         )
 
     return StreamingResponse(
@@ -226,43 +250,3 @@ def get_receipt_pdf(
             "Content-Disposition": f"inline; filename=receipt_{sale_type}_{sale_id}.pdf"
         },
     )
-
-@router.post("/print")
-def print_receipt_direct(payload: dict):
-    """
-    payload = {
-      "label": "Diesel",
-      "details": "10L",
-      "total": 650.00,
-      "paid": 1000.00,
-      "change": 350.00
-    }
-    """
-    if not check_printer("XP-58H"):
-        raise HTTPException(status_code=500, detail="Printer offline / USB unplugged")
-
-    try:
-        p = Win32Raw("XP-58H")
-        
-        p.set(align='center', bold=True, width=2, height=2)
-        p.text("GASTOKITA\n")
-        p.set(align='center', bold=False, width=1, height=1)
-        p.text("U-Fuel Receipt\n")
-        p.text("------------------------------\n")
-        p.set(align='left')
-        p.text(f"{payload.get('label','')} {payload.get('details','')}\n")
-        p.text(f"Due:  P{payload.get('total',0):.2f}\n")
-        p.text(f"Paid: P{payload.get('paid',0):.2f}\n")
-        p.set(align='center', bold=True, width=2, height=2)
-        p.text(f"\nP {payload.get('change',0):.2f}\n")
-        p.set(align='center', bold=True, width=1, height=1)
-        p.text("CHANGE\n\n")
-        p.set(align='center')
-        p.text("Thank you!\n")
-        p.text("------------------------------\n")
-        p.cut()
-        p.close()
-        
-        return {"status": "printed"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}, 500

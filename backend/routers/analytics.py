@@ -3,10 +3,11 @@ from datetime import date, datetime, timedelta
 from collections import defaultdict
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, text
-from ..db.database import get_session
-from ..routers.expenses import get_unified_expenses_summary
+from db.database import get_session
+from routers.expenses import get_unified_expenses_summary
+from services.auth import require_admin
 
-router = APIRouter(prefix="/analytics", tags=["Analytics"])
+router = APIRouter(prefix="/analytics", tags=["Analytics"], dependencies=[Depends(require_admin)])
 
 ProductType = Literal["fuel", "oil", "all"]
 
@@ -23,7 +24,7 @@ def get_peak_hours(
     fuel_hourly = {}
     if product_type in ("fuel", "all"):
         fuel_sql = text("""
-            SELECT CAST(EXTRACT(HOUR FROM sold_at) AS INTEGER) as hour,
+            SELECT CAST(strftime('%H', sold_at) AS INTEGER) as hour,
                 COUNT(*) as cnt,
                 COALESCE(SUM(total_amount),0) as revenue,
                 COALESCE(SUM(liters_sold),0) as qty
@@ -39,7 +40,7 @@ def get_peak_hours(
     oil_hourly = {}
     if product_type in ("oil", "all"):
         oil_sql = text("""
-            SELECT CAST(EXTRACT(HOUR FROM sold_at) AS INTEGER) as hour,
+            SELECT CAST(strftime('%H', sold_at) AS INTEGER) as hour,
                 COUNT(*) as cnt,
                 COALESCE(SUM(total_amount),0) as revenue,
                 COALESCE(SUM(quantity),0) as qty
@@ -115,57 +116,48 @@ def get_demand_heatmap(
     session: Session = Depends(get_session)
 ):
     since_date = datetime.now() - timedelta(days=days)
+    day_labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
-    data = []
-    if product_type in ("fuel","all"):
-        sql_fuel = text("""
-            SELECT CAST(EXTRACT(DOW FROM sold_at) AS INTEGER) as dow,
-                CAST(EXTRACT(HOUR FROM sold_at) AS INTEGER) as hour,
-                COUNT(*) as cnt
-            FROM sale WHERE sold_at >= :since_date GROUP BY dow, hour
+    def run(table: str):
+        sql = text(f"""
+            SELECT CAST(strftime('%w', sold_at) AS INTEGER) AS dow,
+                   CAST(strftime('%H', sold_at) AS INTEGER) AS hour,
+                   COUNT(*) AS cnt
+            FROM {table}
+            WHERE sold_at >= :since_date
+            GROUP BY dow, hour
         """)
-        for r in session.execute(sql_fuel, {"since_date": since_date}).fetchall():
-            data.append({"day": r[0], "hour": r[1], "count": r[2], "type": "fuel"})
-
-    if product_type in ("oil","all"):
-        sql_oil = text("""
-            SELECT CAST(strftime('%w', sold_at) AS INTEGER) as dow,
-                   CAST(strftime('%H', sold_at) AS INTEGER) as hour,
-                   COUNT(*) as cnt
-            FROM oil_sale WHERE sold_at >= :since_date GROUP BY dow, hour
-        """)
-        for r in session.execute(sql_oil, {"since_date": since_date}).fetchall():
-            data.append({"day": r[0], "hour": r[1], "count": r[2], "type": "oil"})
+        return session.execute(sql, {"since_date": since_date}).fetchall()
 
     if product_type == "all":
         merged = {}
-        for d in data:
-            key = (d["day"], d["hour"])
-            merged[key] = merged.get(key, 0) + d["count"]
-        merged_data = [{"day": k[0], "hour": k[1], "count": v} for k,v in merged.items()]
-        return {"product_type": product_type, "data": merged_data, "day_labels": ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"]}
-    
+        for table in ("sale", "oil_sale"):
+            for dow, hour, cnt in run(table):
+                merged[(dow, hour)] = merged.get((dow, hour), 0) + cnt
+        return {
+            "product_type": product_type,
+            "data": [{"day": k[0], "hour": k[1], "count": v} for k, v in merged.items()],
+            "day_labels": day_labels,
+        }
+
+    table = "sale" if product_type == "fuel" else "oil_sale"
     return {
         "product_type": product_type,
-        "data": [{"day": r["day"], "hour": r["hour"], "count": r["count"]} for r in data],
-        "day_labels": ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"]
+        "data": [{"day": d, "hour": h, "count": c} for d, h, c in run(table)],
+        "day_labels": day_labels,
     }
 
 @router.get("/profit-margins/fuel")
 def get_fuel_profit_margins(days: int = 30, session: Session = Depends(get_session)):
-    """
-    FIXED: Uses fuel_sale_batch + fuel_batch for true FIFO COGS
-    Old code used AVG(cost) or 0 when no batch -> 100% margin bug
-    """
     since = datetime.now() - timedelta(days=days)
     sql = text("""
         WITH sales_in_period AS (
-            SELECT id, fuel_id, liters_sold, total_amount as revenue, price_per_liter
+            SELECT id, fuel_id, liters_sold, total_amount as revenue
             FROM sale
             WHERE sold_at >= :since
+              AND payment_status = 'paid'
         ),
         cogs AS (
-            -- True FIFO cost from fuel_sale_batch -> fuel_batch
             SELECT 
                 s.fuel_id,
                 COALESCE(SUM(fsb.liters_consumed * fb.cost_per_liter), 0) as total_cost,
@@ -176,7 +168,6 @@ def get_fuel_profit_margins(days: int = 30, session: Session = Depends(get_sessi
             GROUP BY s.fuel_id
         ),
         fallback_cost AS (
-            -- Fallback: if fuel_sale_batch is empty (old sales), use weighted avg cost from fuel_batch
             SELECT 
                 fb.fuel_id,
                 CASE WHEN SUM(fb.liters_initial) > 0 
@@ -205,21 +196,17 @@ def get_fuel_profit_margins(days: int = 30, session: Session = Depends(get_sessi
             fuel_name,
             liters_sold,
             revenue,
+            -- Charge FIFO cost for FIFO-tracked liters + fallback cost for any remaining untracked liters
+            (cogs_from_fifo + MAX(liters_sold - liters_fifo, 0) * fallback_avg_cost) as total_cost,
             CASE 
-                WHEN liters_fifo > 0 THEN cogs_from_fifo
-                ELSE liters_sold * fallback_avg_cost
-            END as total_cost,
-            CASE 
-                WHEN liters_fifo > 0 THEN cogs_from_fifo / NULLIF(liters_fifo,0)
+                WHEN liters_sold > 0 
+                THEN (cogs_from_fifo + MAX(liters_sold - liters_fifo, 0) * fallback_avg_cost) / liters_sold
                 ELSE fallback_avg_cost
             END as cost_per_liter,
+            (revenue - (cogs_from_fifo + MAX(liters_sold - liters_fifo, 0) * fallback_avg_cost)) as profit,
             CASE 
-                WHEN liters_fifo > 0 THEN (revenue - cogs_from_fifo)
-                ELSE (revenue - liters_sold * fallback_avg_cost)
-            END as profit,
-            CASE 
-                WHEN revenue > 0 AND liters_fifo > 0 THEN ((revenue - cogs_from_fifo) / revenue * 100)
-                WHEN revenue > 0 THEN ((revenue - liters_sold * fallback_avg_cost) / revenue * 100)
+                WHEN revenue > 0 
+                THEN ((revenue - (cogs_from_fifo + MAX(liters_sold - liters_fifo, 0) * fallback_avg_cost)) / revenue * 100)
                 ELSE 0
             END as margin_percent
         FROM agg
@@ -268,6 +255,7 @@ def get_oil_profit_margins(days: int = 30, session: Session = Depends(get_sessio
         FROM oil_sale os
         JOIN oil_product op ON op.id = os.oil_product_id
         WHERE os.sold_at >= :since
+          AND os.payment_status = 'paid'
         GROUP BY op.id, op.brand, op.name
     """)
     rows = session.execute(sql, {"since": since}).fetchall()
@@ -288,65 +276,40 @@ def get_oil_profit_margins(days: int = 30, session: Session = Depends(get_sessio
         })
     return result
 
-@router.get("/net-profit/summary")
-def get_net_profit_summary(
-    days: int = Query(30, description="Last N days to analyze"),
-    session: Session = Depends(get_session)
-):
-    """
-    Calculates Net Profit across the station:
-    Net Profit = Total Revenue (Fuel + Oil) - Total Expenses (Operational + Restocks)
-    """
-    if days == 1:
-        start_date = date.today()
-        end_date = date.today()
-        since = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    else:
-        start_date = date.today() - timedelta(days=days)
-        end_date = date.today()
-        since = datetime.now() - timedelta(days=days)
-
-    fuel_sql = text("SELECT COALESCE(SUM(total_amount), 0) FROM sale WHERE sold_at >= :since AND payment_status = 'paid'")
-    oil_sql = text("SELECT COALESCE(SUM(total_amount), 0) FROM oil_sale WHERE sold_at >= :since AND payment_status = 'paid'")
-
-    fuel_revenue = float(session.execute(fuel_sql, {"since": since}).scalar() or 0.0)
-    oil_revenue = float(session.execute(oil_sql, {"since": since}).scalar() or 0.0)
-    total_revenue = fuel_revenue + oil_revenue
-
-    expenses_data = get_unified_expenses_summary(start_date=start_date, end_date=end_date, session=session)
-    expense_summary = expenses_data["summary"]
-
-    operational_expenses = expense_summary["operational_expenses"]
-    fuel_restock_expenses = expense_summary["fuel_restock_expenses"]
-    oil_restock_expenses = expense_summary["oil_restock_expenses"]
-    total_expenses = expense_summary["total_expenses"]
-
-    total_cogs = fuel_restock_expenses + oil_restock_expenses
-    gross_profit = total_revenue - total_cogs
-    net_profit = total_revenue - total_expenses
+@router.get("/profit-margins/unified")
+def get_unified_profit_margins(days: int = 30, session: Session = Depends(get_session)):
+    fuel_margins = get_fuel_profit_margins(days=days, session=session)
+    oil_margins = get_oil_profit_margins(days=days, session=session)
     
-    net_profit_margin = (net_profit / total_revenue * 100) if total_revenue > 0 else 0.0
-    gross_profit_margin = (gross_profit / total_revenue * 100) if total_revenue > 0 else 0.0
-
+    total_fuel_rev = sum(f["revenue"] for f in fuel_margins)
+    total_fuel_cost = sum(f["total_cost"] for f in fuel_margins)
+    total_fuel_profit = sum(f["profit"] for f in fuel_margins)
+    
+    total_oil_rev = sum(o["revenue"] for o in oil_margins)
+    total_oil_cost = sum(o["total_cost"] for o in oil_margins)
+    total_oil_profit = sum(o["profit"] for o in oil_margins)
+    
+    combined_rev = total_fuel_rev + total_oil_rev
+    combined_cost = total_fuel_cost + total_oil_cost
+    combined_profit = total_fuel_profit + total_oil_profit
+    combined_margin = (combined_profit / combined_rev * 100) if combined_rev else 0
+    
     return {
-        "period_days": days,
-        "date_range": f"{start_date} to {end_date}",
-        "revenue": {
-            "fuel_revenue": round(fuel_revenue, 2),
-            "oil_revenue": round(oil_revenue, 2),
-            "total_revenue": round(total_revenue, 2)
-        },
-        "expenses": {
-            "operational_expenses": round(operational_expenses, 2),
-            "fuel_restock_expenses": round(fuel_restock_expenses, 2),
-            "oil_restock_expenses": round(oil_restock_expenses, 2),
-            "total_expenses": round(total_expenses, 2)
-        },
-        "profitability": {
-            "gross_profit": round(gross_profit, 2),
-            "gross_profit_margin_percent": round(gross_profit_margin, 2),
-            "net_profit": round(net_profit, 2),
-            "net_profit_margin_percent": round(net_profit_margin, 2)
+        "fuel": fuel_margins,
+        "oil": oil_margins,
+        "summary": {
+            "fuel_revenue": round(total_fuel_rev,2),
+            "fuel_cost": round(total_fuel_cost,2),
+            "fuel_profit": round(total_fuel_profit,2),
+            "fuel_margin_percent": round((total_fuel_profit/total_fuel_rev*100) if total_fuel_rev else 0,2),
+            "oil_revenue": round(total_oil_rev,2),
+            "oil_cost": round(total_oil_cost,2),
+            "oil_profit": round(total_oil_profit,2),
+            "oil_margin_percent": round((total_oil_profit/total_oil_rev*100) if total_oil_rev else 0,2),
+            "total_revenue": round(combined_rev,2),
+            "total_cost": round(combined_cost,2),
+            "total_profit": round(combined_profit,2),
+            "total_margin_percent": round(combined_margin,2)
         }
     }
 
@@ -366,9 +329,8 @@ def get_revenue_summary(days: int = Query(30), session: Session = Depends(get_se
     f_rev, f_liters, f_cnt = session.execute(fuel_sql, {"since": since}).one()
     o_rev, o_qty, o_cnt = session.execute(oil_sql, {"since": since}).one()
 
-    net_profit_data = get_net_profit_summary(days=days, session=session)
-    expenses = net_profit_data["expenses"]
-    profitability = net_profit_data["profitability"]
+    unified = get_unified_profit_margins(days=days, session=session)
+    summary = unified["summary"]
     
     return {
         "period_days": days,
@@ -385,11 +347,55 @@ def get_revenue_summary(days: int = Query(30), session: Session = Depends(get_se
         "combined": {
             "revenue": round((f_rev or 0) + (o_rev or 0), 2),
             "transactions": (f_cnt or 0) + (o_cnt or 0),
-            "total_expenses": expenses["total_expenses"],
-            "net_profit": profitability["net_profit"],
-            "net_margin_percent": profitability["net_profit_margin_percent"]
+             "cost": summary["total_cost"],
+            "profit": summary["total_profit"],
+            "margin_percent": summary["total_margin_percent"]
         }
     }
+
+def _to_date(v):
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    return datetime.fromisoformat(str(v)).date()
+
+@router.get("/sales-trend")
+def get_sales_trend(days: int = Query(30), session: Session = Depends(get_session)):
+    today = date.today()
+    start = today - timedelta(days=days - 1)
+    since = datetime.combine(start, datetime.min.time())
+    weekly = days > 90
+
+    def bucket(d):
+        return d - timedelta(days=d.weekday()) if weekly else d
+
+    def totals(table):
+        rows = session.execute(
+            text(f"SELECT sold_at, total_amount FROM {table} WHERE sold_at >= :since AND payment_status = 'paid'"),
+            {"since": since},
+        ).fetchall()
+        acc = defaultdict(float)
+        for sold_at, amount in rows:
+            acc[bucket(_to_date(sold_at))] += float(amount or 0)
+        return acc
+
+    fuel, oil = totals("sale"), totals("oil_sale")
+
+    series = []
+    step = timedelta(days=7 if weekly else 1)
+    cur = bucket(start)
+    while cur <= today:
+        f, o = round(fuel.get(cur, 0), 2), round(oil.get(cur, 0), 2)
+        series.append({
+            "date": cur.isoformat(),
+            "label": cur.strftime("%b %d"),
+            "fuel": f,
+            "oil": o,
+            "total": round(f + o, 2),
+        })
+        cur += step
+    return {"period_days": days, "interval": "week" if weekly else "day", "series": series}
 
 @router.get("/oil/top-selling")
 def get_top_oils(days: int = 30, limit: int = 5, session: Session = Depends(get_session)):
@@ -413,13 +419,6 @@ def get_attendant_rankings(
     include_breakdown: bool = Query(False, description="Include fuel & payment breakdown per attendant"),
     session: Session = Depends(get_session)
 ):
-    """
-    Rank attendants by sales performance.
-    - Combines fuel + oil sales (based on attendant_name)
-    - Sortable by revenue, liters, transactions, oil_pcs, avg_ticket
-    - Returns podium ranking with fuel/oil breakdown
-    Example: /analytics/attendants/ranking?days=7&product_type=all&sort_by=revenue
-    """
     since = datetime.now() - timedelta(days=days)
     
     fuel_stats = {}
@@ -568,22 +567,6 @@ def get_attendant_rankings(
         "insight": f"Top performer is {limited[0]['attendant_name']} with ₱{limited[0]['total_revenue']} revenue in last {days} days." if limited else "No sales in period."
     }
 
-@router.get("/attendants/leaderboard")
-def get_attendant_leaderboard(
-    days: int = Query(7, description="Period: 1=today, 7=week, 30=month"),
-    session: Session = Depends(get_session)
-):
-    """Podium-style top 3 for quick dashboard widget"""
-    data = get_attendant_rankings(days=days, product_type="all", sort_by="revenue", limit=3, include_breakdown=False, session=session)
-    rankings = data["rankings"]
-    return {
-        "period_days": days,
-        "podium": rankings,
-        "total_attendants": data["total_attendants"],
-        "top_1": rankings[0] if len(rankings)>0 else None,
-        "top_2": rankings[1] if len(rankings)>1 else None,
-        "top_3": rankings[2] if len(rankings)>2 else None,
-    }
 
 @router.get("/attendants/{attendant_name}/performance")
 def get_attendant_performance(
@@ -591,7 +574,6 @@ def get_attendant_performance(
     days: int = Query(30),
     session: Session = Depends(get_session)
 ):
-    """Detailed performance for a single attendant: daily trend, fuel mix, payment mix, hourly pattern"""
     since = datetime.now() - timedelta(days=days)
 
     fuel_sql = text("""
@@ -632,7 +614,7 @@ def get_attendant_performance(
     fuel_mix = [{"fuel_name": r[0], "transactions": r[1], "liters": round(r[2],2), "revenue": round(r[3],2)} for r in session.execute(mix_sql, {"name": attendant_name, "since": since}).fetchall()]
 
     hourly_sql = text("""
-        SELECT CAST(EXTRACT(HOUR FROM sold_at) AS INTEGER) as hour, COUNT(*) as cnt, SUM(total_amount) as rev
+        SELECT CAST(strftime('%H', sold_at) AS INTEGER) as hour, COUNT(*) as cnt, SUM(total_amount) as rev
         FROM sale WHERE attendant_name=:name AND sold_at>=:since GROUP BY hour
     """)
     hourly = [{"hour": r[0], "transactions": r[1], "revenue": round(r[2],2)} for r in session.execute(hourly_sql, {"name": attendant_name, "since": since}).fetchall()]

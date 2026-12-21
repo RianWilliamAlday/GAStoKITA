@@ -1,14 +1,21 @@
+import hashlib
+import hmac
+import json
+import os
+from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlmodel import Session, select, func
 from datetime import datetime
 from typing import Optional, Literal, List
 from pydantic import BaseModel
-from ..db.database import get_session, Sale, Fuel, Pump, FuelBatch, FuelSaleBatch, OilProduct, OilSale, Attendant, User
-from ..services.gcashService import create_gcash_checkout, retrieve_checkout
-from ..services.auth import get_current_user
+from db.database import get_session, Sale, Fuel, Pump, FuelBatch, FuelSaleBatch, OilProduct, OilSale, Attendant, User
+from services.gcashService import create_gcash_checkout, retrieve_checkout
+from services.auth import get_current_user
+from services.discounts import compute_discount, allocate
 
 router = APIRouter(prefix="/api/payments", tags=["GCash Payments"])
 ProductType = Literal["fuel", "oil", "multi"]
+load_dotenv()
 
 class MultiFuelItem(BaseModel):
     pump_id: Optional[int] = None
@@ -29,6 +36,8 @@ class GCashDialogRequest(BaseModel):
     attendant_name: str
     fuel_items: Optional[List[MultiFuelItem]] = []
     oil_items: Optional[List[MultiOilItem]] = []
+    discount_type: Optional[str] = None
+    discount_value: float = 0.0
 
 def get_fifo_batches(session: Session, fuel_id: int):
     return session.exec(select(FuelBatch).where(FuelBatch.fuel_id == fuel_id, FuelBatch.liters_remaining > 0).order_by(FuelBatch.restocked_at.asc(), FuelBatch.id.asc())).all()
@@ -135,6 +144,16 @@ def create_dialog_checkout(
             pending_oil_sales.append(os_item)
 
         total_amount = round(total_amount, 2)
+
+        discount_total = compute_discount(total_amount, data.discount_type, data.discount_value)
+        if discount_total:
+            all_rows = pending_sales + pending_oil_sales
+            shares = allocate(discount_total, [r.total_amount for r in all_rows])
+            for r, share in zip(all_rows, shares):
+                r.discount_amount = share
+                r.total_amount = round(r.total_amount - share, 2)
+            total_amount = round(total_amount - discount_total, 2)
+
         session.flush()
 
         item_cnt = len(pending_sales) + len(pending_oil_sales)
@@ -174,6 +193,7 @@ def create_dialog_checkout(
             "checkout_id": checkout['checkout_id'],
             "checkout_url": checkout['checkout_url'],
             "total_amount": total_amount,
+            "discount_amount": discount_total,
             "status": "pending"
         }
 
@@ -204,6 +224,9 @@ def create_dialog_checkout(
             total_amount += take * b.selling_price
             liters_needed -= take
         total_amount = round(total_amount, 2)
+        gross_unit_price = round(total_amount / data.liters_sold, 2)
+        discount_amount = compute_discount(total_amount, data.discount_type, data.discount_value)
+        total_amount = round(total_amount - discount_amount, 2)
         description = f"{fuel.name} {data.liters_sold}L"
 
         sale = Sale(
@@ -212,8 +235,9 @@ def create_dialog_checkout(
             attendant_name=data.attendant_name,
             recorded_by=current_user.id,
             liters_sold=data.liters_sold,
-            price_per_liter=round(total_amount / data.liters_sold, 2),
+            price_per_liter=gross_unit_price,
             total_amount=total_amount,
+            discount_amount=discount_amount,
             amount_paid=0,
             change_given=0,
             receipt_no="PENDING",
@@ -231,6 +255,8 @@ def create_dialog_checkout(
         if oil.stock < data.quantity:
             raise HTTPException(400, f"Not enough oil stock. Only {oil.stock} pcs")
         total_amount = round(oil.price * data.quantity, 2)
+        discount_amount = compute_discount(total_amount, data.discount_type, data.discount_value)
+        total_amount = round(total_amount - discount_amount, 2)
         description = f"{oil.brand} {oil.name} x{data.quantity}"
 
         oil_sale = OilSale(
@@ -238,6 +264,7 @@ def create_dialog_checkout(
             quantity=data.quantity,
             price_per_unit=oil.price,
             total_amount=total_amount,
+            discount_amount=discount_amount,
             amount_paid=0,
             change_given=0,
             receipt_no="PENDING",
@@ -286,10 +313,11 @@ def create_dialog_checkout(
         "checkout_id": checkout['checkout_id'],
         "checkout_url": checkout['checkout_url'],
         "total_amount": total_amount,
+        "discount_amount": discount_amount,
         "status": "pending"
     }
 
-@router.get("/gcash/status/{checkout_id}")
+@router.get("/gcash/status/{checkout_id}", dependencies=[Depends(get_current_user)])
 def check_status(checkout_id: str, session: Session = Depends(get_session)):
     try:
         info = retrieve_checkout(checkout_id)
@@ -327,8 +355,7 @@ def check_status(checkout_id: str, session: Session = Depends(get_session)):
         "paymongo": info["payments"]
     }
 
-@router.post("/gcash/manual-confirm/{identifier}")
-def manual_confirm(identifier: str, product_type: str = "fuel", gcash_ref: str = None, session: Session = Depends(get_session)):
+def _mark_paid(identifier: str, product_type: str, gcash_ref: Optional[str], session: Session):
     if product_type == "multi" or not identifier.isdigit():
         fuel_sales = session.exec(select(Sale).where((Sale.transaction_ref == identifier) | (Sale.paymongo_checkout_id == identifier))).all()
         oil_sales = session.exec(select(OilSale).where((OilSale.transaction_ref == identifier) | (OilSale.paymongo_checkout_id == identifier))).all()
@@ -442,6 +469,8 @@ def manual_confirm(identifier: str, product_type: str = "fuel", gcash_ref: str =
         else:
             sale = session.get(OilSale, sale_int_id)
             if not sale: raise HTTPException(404, "Oil sale not found")
+            if sale.payment_status == 'paid':
+                return {"message": "Already paid", "sale_id": sale_int_id}
             oil = session.get(OilProduct, sale.oil_product_id)
             if oil:
                 oil.stock -= sale.quantity
@@ -453,9 +482,47 @@ def manual_confirm(identifier: str, product_type: str = "fuel", gcash_ref: str =
             session.commit()
             return {"message": "Oil sale confirmed PAID", "sale_id": sale_int_id, "receipt_no": sale.receipt_no}
 
+def _pending_sales(identifier: str, product_type: str, session: Session) -> list:
+    if product_type == "multi" or not identifier.isdigit():
+        rows = []
+        for model in (Sale, OilSale):
+            rows += session.exec(select(model).where((model.transaction_ref == identifier) | (model.paymongo_checkout_id == identifier))).all()
+        if not rows and identifier.isdigit():
+            for model in (Sale, OilSale):
+                rows += session.exec(select(model).where(model.id == int(identifier))).all()
+    else:
+        row = session.get(Sale if product_type == "fuel" else OilSale, int(identifier))
+        rows = [row] if row else []
+    return [r for r in rows if r.payment_status != "paid"]
+
+@router.post("/gcash/manual-confirm/{identifier}")
+def manual_confirm(identifier: str, product_type: str = "fuel", gcash_ref: str = None,
+                   session: Session = Depends(get_session), current_user: User = Depends(get_current_user)):
+    for sale in _pending_sales(identifier, product_type, session):
+        if not sale.paymongo_checkout_id:
+            raise HTTPException(400, "This sale has no PayMongo checkout to verify")
+        try:
+            paid = retrieve_checkout(sale.paymongo_checkout_id)["is_paid"]
+        except Exception as e:
+            raise HTTPException(502, f"Could not verify the payment with PayMongo: {e}")
+        if not paid:
+            raise HTTPException(402, "PayMongo has not received this payment yet")
+    return _mark_paid(identifier, product_type, gcash_ref, session)
+
+def _verify_signature(raw: bytes, header: str) -> None:
+    secret = os.getenv("PAYMONGO_SECRET_KEY")
+    if not secret:
+        raise HTTPException(503, "PAYMONGO_SECRET_KEY is not set")
+    parts = dict(p.strip().split("=", 1) for p in header.split(",") if "=" in p)
+    expected = hmac.new(secret.encode(), parts.get("t", "").encode() + b"." + raw, hashlib.sha256).hexdigest()
+    if not any(hmac.compare_digest(expected.encode(), parts.get(k, "").encode()) for k in ("te", "li")):
+        raise HTTPException(401, "Invalid webhook signature")
+
 @router.post("/webhooks/paymongo")
 async def webhook(request: Request, session: Session = Depends(get_session)):
-    payload = await request.json()
+    raw = await request.body()
+    _verify_signature(raw, request.headers.get("paymongo-signature", ""))
+    payload = json.loads(raw)
     data = payload.get("data", {})
     attr = data.get("attributes", {})
     event_type = attr.get("type")
@@ -465,9 +532,9 @@ async def webhook(request: Request, session: Session = Depends(get_session)):
         sales = session.exec(select(Sale).where(Sale.paymongo_checkout_id == checkout_id)).all()
         oil_sales = session.exec(select(OilSale).where(OilSale.paymongo_checkout_id == checkout_id)).all()
         if len(sales) + len(oil_sales) > 1:
-            return manual_confirm(checkout_id, "multi", session=session)
+            return _mark_paid(checkout_id, "multi", None, session)
         elif sales:
-            return manual_confirm(str(sales[0].id), "fuel", session=session)
+            return _mark_paid(str(sales[0].id), "fuel", None, session)
         elif oil_sales:
-            return manual_confirm(str(oil_sales[0].id), "oil", session=session)
+            return _mark_paid(str(oil_sales[0].id), "oil", None, session)
     return {"status": "ignored", "type": event_type}

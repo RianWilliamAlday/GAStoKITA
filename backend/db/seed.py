@@ -1,6 +1,6 @@
 from requests import session
 from sqlmodel import Session, select
-from.database import User, UserRole, engine, Fuel, Pump
+from db.database import User, UserRole, engine, Fuel, Pump
 from services.auth import hash_password
 import json, os
 
@@ -15,7 +15,7 @@ def seed_data():
             return
 
         fuels = [
-            Fuel(name="Regular", price=55.0, actual_liters=8092.0, tank_capacity=8092.0),
+            Fuel(name="Regular", price=55.0, actual_liters=00.0, tank_capacity=8092.0),
             Fuel(name="Premium", price=60.0, actual_liters=6000.0, tank_capacity=6000.0),
             Fuel(name="Diesel", price=50.0, actual_liters=8092.0, tank_capacity=8092.0),
         ]
@@ -38,7 +38,7 @@ def seed_data():
         if not admin_exists:
             admin = User(
                 name="Admin",
-                email=None,
+                email="admin@gmail.com",
                 password_hash=hash_password("admin123"),
                 role=UserRole.ADMIN
             )
@@ -47,6 +47,6 @@ def seed_data():
         print("Created default admin with password: admin123")
 
 if __name__ == "__main__":
-    from.database import create_db_and_tables
+    from db.database import create_db_and_tables
     create_db_and_tables()
     seed_data()

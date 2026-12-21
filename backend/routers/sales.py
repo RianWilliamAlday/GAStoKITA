@@ -1,21 +1,22 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select, and_, func, text
-from ..db.database import get_session, Sale, Fuel, User, Pump, OilProduct, OilSale, FuelBatch, FuelSaleBatch, Attendant
-from ..models.schemas import (
+from db.database import get_session, Sale, Fuel, User, Pump, OilProduct, OilSale, FuelBatch, FuelSaleBatch, Attendant
+from models.schemas import (
     SaleCreate, SaleResponse, SaleHistoryItem, SalesHistoryResponse,
     OilSaleCreate, OilSaleResponse, OilSaleHistoryItem, OilSalesHistoryResponse,
     UnifiedSaleItem, UnifiedHistoryResponse, ProductType,
     FifoSaleDetail, MultiSaleCreate, MultiSaleResponse, 
     MultiFuelItem, MultiOilItem
 )
-from ..services.auth import get_current_user
+from services.auth import get_current_user
+from services.discounts import compute_discount, allocate
 from datetime import datetime, date, time
 from typing import List, Optional
 
 router = APIRouter(prefix="/api/sales", tags=["Centralized Sales"])
 
 def validate_attendant(session, name: str):
-    from..db.database import Attendant
+    from db.database import Attendant
     att = session.exec(select(Attendant).where(func.lower(Attendant.name) == name.lower(), Attendant.is_active == True)).first()
     if not att:
         cnt = session.exec(select(func.count()).select_from(Attendant)).one()
@@ -48,6 +49,14 @@ def get_current_fifo_price(session: Session, fuel_id: int, fuel_fallback: Fuel =
     if batches:
         return batches[0].selling_price
     return fuel_fallback.price if fuel_fallback else 0.0
+
+def split_gcash_part(data, total: float) -> float:
+    if (data.payment_method or "").lower() != "split":
+        return 0.0
+    g = round(float(getattr(data, "gcash_amount", 0) or 0), 2)
+    if g <= 0 or g >= total - 0.01:
+        raise HTTPException(400, f"Split payment needs a GCash amount between 0 and the total (P{total:.2f}), got P{g:.2f}")
+    return g
 
 @router.post("/fuel", response_model=SaleResponse)
 def create_fuel_sale(
@@ -95,6 +104,8 @@ def create_fuel_sale(
 
     weighted_avg_price = total_amount / data.liters_sold if data.liters_sold > 0 else 0
     total_amount = round(total_amount, 2)
+    discount_amount = compute_discount(total_amount, getattr(data, "discount_type", None), getattr(data, "discount_value", 0))
+    total_amount = round(total_amount - discount_amount, 2)
     is_gcash = data.payment_method.lower() == "gcash"
 
     if is_gcash:
@@ -111,11 +122,12 @@ def create_fuel_sale(
             receipt_no="PENDING",
             payment_method="gcash",
             payment_status="pending",
-            paymongo_checkout_id=None
+            paymongo_checkout_id=None,
+            discount_amount=discount_amount
         )
     
         try:
-            from ..services.gcashService import create_gcash_checkout
+            from services.gcashService import create_gcash_checkout
             checkout = create_gcash_checkout(
                 amount_php=total_amount,
                 description=f"{fuel.name} {data.liters_sold}L - {clean_name}",
@@ -156,6 +168,8 @@ def create_fuel_sale(
             session.rollback()
             raise HTTPException(500, f"PayMongo GCash failed: {str(e)}")
 
+    gcash_part = split_gcash_part(data, total_amount)
+
     if data.amount_paid < total_amount - 0.01:
         raise HTTPException(400, f"Amount paid P{data.amount_paid:.2f} is less than due P{total_amount:.2f}")
     change_given = round(data.amount_paid - total_amount, 2)
@@ -175,8 +189,10 @@ def create_fuel_sale(
         amount_paid=round(data.amount_paid, 2),
         change_given=change_given,
         receipt_no="TMP",
-        payment_method="cash",
-        payment_status="paid"
+        payment_method="split" if gcash_part else "cash",
+        payment_status="paid",
+        gcash_amount=gcash_part,
+        discount_amount=discount_amount
     )
     session.add(sale)
     session.flush()
@@ -224,7 +240,8 @@ def create_fuel_sale(
         payment_method=sale.payment_method,
         sold_at=sale.sold_at,
         fifo_breakdown=fifo_details,
-        is_split_price=len(fifo_details) > 1
+        is_split_price=len(fifo_details) > 1,
+        discount_amount=discount_amount
     )
 
 @router.post("/oil", response_model=OilSaleResponse)
@@ -243,6 +260,8 @@ def create_oil_sale(
 
     attendant = data.attendant_name or current_user.name
     total = round(data.quantity * oil.price, 2)
+    discount_amount = compute_discount(total, getattr(data, "discount_type", None), getattr(data, "discount_value", 0))
+    total = round(total - discount_amount, 2)
     is_gcash = data.payment_method.lower() == "gcash"
 
     if is_gcash:
@@ -258,7 +277,8 @@ def create_oil_sale(
             payment_status="pending",
             paymongo_checkout_id=None,
             attendant_name=attendant,
-            sold_by=current_user.id
+            sold_by=current_user.id,
+            discount_amount=discount_amount
         )
         session.add(sale)
         session.flush()
@@ -266,7 +286,7 @@ def create_oil_sale(
         session.add(sale)
 
         try:
-            from..services.gcashService import create_gcash_checkout
+            from services.gcashService import create_gcash_checkout
             checkout = create_gcash_checkout(
                 amount_php=total,
                 description=f"{oil.brand} {oil.name} x{data.quantity}",
@@ -302,6 +322,8 @@ def create_oil_sale(
             session.rollback()
             raise HTTPException(500, f"PayMongo GCash failed: {str(e)}")
 
+    gcash_part = split_gcash_part(data, total)
+
     if data.amount_paid < total - 0.01:
         raise HTTPException(400, f"Amount paid P{data.amount_paid:.2f} is less than due P{total:.2f}")
 
@@ -317,10 +339,12 @@ def create_oil_sale(
         amount_paid=round(data.amount_paid, 2),
         change_given=change_given,
         receipt_no="TMP",
-        payment_method="cash",
+        payment_method="split" if gcash_part else "cash",
         payment_status="paid",
+        gcash_amount=gcash_part,
         attendant_name=attendant,
-        sold_by=current_user.id
+        sold_by=current_user.id,
+        discount_amount=discount_amount
     )
     session.add(sale)
     session.flush()
@@ -344,7 +368,8 @@ def create_oil_sale(
         attendant_name=sale.attendant_name,
         sold_at=sale.sold_at,
         recorded_by=current_user.name,
-        remaining_stock=oil.stock
+        remaining_stock=oil.stock,
+        discount_amount=discount_amount
     )
 
 @router.post("/multi", response_model=MultiSaleResponse)
@@ -431,7 +456,29 @@ def create_multi_sale(
         })
 
     grand_total = round(total_fuel_amount + total_oil_amount, 2)
+    subtotal = grand_total
+    discount_total = compute_discount(subtotal, getattr(data, "discount_type", None), getattr(data, "discount_value", 0))
+    grand_total = round(subtotal - discount_total, 2)
+    row_gross = [p["item_total"] for p in fuel_preparations] + [p["item_total"] for p in oil_preparations]
+    discount_shares = allocate(discount_total, row_gross)
+    row_net = [round(g - d, 2) for g, d in zip(row_gross, discount_shares)]
+
     is_gcash = data.payment_method.lower() == "gcash"
+
+    gcash_total = split_gcash_part(data, grand_total)
+    stored_pm = "split" if gcash_total else data.payment_method.lower()
+
+    n_rows = len(fuel_preparations) + len(oil_preparations)
+    gcash_shares = [0.0] * n_rows
+    if gcash_total and n_rows:
+        row_totals = row_net
+        assigned = 0.0
+        for i, t in enumerate(row_totals):
+            if i == n_rows - 1:
+                gcash_shares[i] = round(gcash_total - assigned, 2)
+            else:
+                gcash_shares[i] = round(gcash_total * t / grand_total, 2)
+                assigned += gcash_shares[i]
 
     if not is_gcash and data.amount_paid < grand_total - 0.01:
         raise HTTPException(
@@ -443,7 +490,7 @@ def create_multi_sale(
     fuel_responses = []
     oil_responses = []
 
-    for prep in fuel_preparations:
+    for fi, prep in enumerate(fuel_preparations):
         fuel = prep["fuel"]
         pump = prep["pump"]
 
@@ -459,13 +506,15 @@ def create_multi_sale(
             recorded_by=current_user.id,
             liters_sold=prep["liters_sold"],
             price_per_liter=round(prep["weighted_avg_price"], 2),
-            total_amount=prep["item_total"],
+            total_amount=row_net[fi],
             amount_paid=paid_amount,
             change_given=change_given,
             receipt_no=trx_ref,
             transaction_ref=trx_ref,
-            payment_method=data.payment_method.lower(),
-            payment_status="pending" if is_gcash else "paid"
+            payment_method=stored_pm,
+            payment_status="pending" if is_gcash else "paid",
+            gcash_amount=gcash_shares[fi],
+            discount_amount=discount_shares[fi]
         )
         session.add(sale)
         session.flush()
@@ -491,6 +540,8 @@ def create_multi_sale(
 
             remaining_batches = get_fifo_batches(session, fuel.id)
             fuel.actual_liters = sum(b.liters_remaining for b in remaining_batches)
+            if remaining_batches:
+                fuel.price = remaining_batches[0].selling_price
             session.add(fuel)
 
         fuel_responses.append(SaleResponse(
@@ -506,13 +557,13 @@ def create_multi_sale(
             amount_paid=paid_amount,
             change_given=change_given,
             receipt_no=trx_ref,
-            payment_method=data.payment_method.lower(),
+            payment_method=stored_pm,
             sold_at=sale.sold_at,
             fifo_breakdown=fifo_details,
             is_split_price=len(fifo_details) > 1
         ))
 
-    for prep in oil_preparations:
+    for oi, prep in enumerate(oil_preparations):
         oil = prep["oil"]
         if not is_gcash:
             oil.stock -= prep["quantity"]
@@ -522,13 +573,15 @@ def create_multi_sale(
             oil_product_id=oil.id,
             quantity=prep["quantity"],
             price_per_unit=prep["price_per_unit"],
-            total_amount=prep["item_total"],
+            total_amount=row_net[len(fuel_preparations) + oi],
             amount_paid=paid_amount,
             change_given=change_given,
             receipt_no=trx_ref,
             transaction_ref=trx_ref,
-            payment_method=data.payment_method.lower(),
+            payment_method=stored_pm,
             payment_status="pending" if is_gcash else "paid",
+            gcash_amount=gcash_shares[len(fuel_preparations) + oi],
+            discount_amount=discount_shares[len(fuel_preparations) + oi],
             attendant_name=clean_name,
             sold_by=current_user.id
         )
@@ -546,7 +599,7 @@ def create_multi_sale(
             amount_paid=paid_amount,
             change_given=change_given,
             receipt_no=trx_ref,
-            payment_method=data.payment_method.lower(),
+            payment_method=stored_pm,
             attendant_name=clean_name,
             sold_at=sale.sold_at,
             recorded_by=current_user.name,
@@ -556,7 +609,7 @@ def create_multi_sale(
     checkout_url, checkout_id = None, None
     if is_gcash:
         try:
-            from ..services.gcashService import create_gcash_checkout
+            from services.gcashService import create_gcash_checkout
             checkout = create_gcash_checkout(
                 amount_php=grand_total,
                 description=f"Multi Sale ({trx_ref})",
@@ -574,9 +627,10 @@ def create_multi_sale(
     return MultiSaleResponse(
         transaction_ref=trx_ref,
         attendant_name=clean_name,
-        payment_method=data.payment_method.lower(),
+        payment_method=stored_pm,
         payment_status="pending" if is_gcash else "paid",
         total_amount=grand_total,
+        discount_amount=discount_total,
         amount_paid=paid_amount,
         change_given=change_given,
         sold_at=trx_timestamp,
@@ -779,7 +833,7 @@ def get_unified_history(
         page_size=page_size
     )
 
-@router.delete("/{sale_id}")
+@router.delete("/{sale_id}", dependencies=[Depends(get_current_user)])
 def void_sale(
     sale_id: int,
     product_type: ProductType = Query(..., description="fuel or oil"),
@@ -859,11 +913,6 @@ def get_daily_liters_summary(
     fuel_id: Optional[int] = Query(None, description="Filter by specific fuel ID"),
     session: Session = Depends(get_session)
 ):
-    """
-    Calculates total liters sold starting from today at 00:00:00 up to current time.
-    Resets automatically at midnight (00:00:00 tomorrow).
-    Includes breakdown per fuel type.
-    """
     today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     today_end = datetime.now().replace(hour=23, minute=59, second=59, microsecond=999999)
 

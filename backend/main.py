@@ -1,10 +1,11 @@
 import os
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 from fastapi.responses import RedirectResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from backend.routers import employees, fuels, inventory, auth, receipt, sales, analytics, expenses, oils, gcash
-from .db.database import create_db_and_tables
+from routers import employees, fuels, auth, receipt, sales, analytics, expenses, oils, gcash, attendant_clock, business_reports, notifications
+from db.database import create_db_and_tables
 from pathlib import Path
 
 @asynccontextmanager
@@ -13,13 +14,17 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(
-    title="Backend",
+    title="GAStoKITA Backend",
     description="API for gas station app",
-    version="1.6.1",
+    version="4.8.5",
     lifespan=lifespan
 )
 
 HTML = os.path.join(os.path.dirname(__file__), "static")
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+app.mount("/static/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 @app.get("/payment/success", response_class=FileResponse)
 def payment_success():
@@ -38,7 +43,6 @@ app.add_middleware(
 )
 
 app.include_router(fuels.router)
-app.include_router(inventory.router)
 app.include_router(receipt.router)
 app.include_router(auth.router)
 app.include_router(sales.router)
@@ -47,3 +51,6 @@ app.include_router(expenses.router)
 app.include_router(oils.router)
 app.include_router(employees.router)
 app.include_router(gcash.router)
+app.include_router(attendant_clock.router)
+app.include_router(business_reports.router)
+app.include_router(notifications.router)

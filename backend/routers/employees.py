@@ -1,11 +1,59 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel import Session, select, func
-from..db.database import get_session, Attendant, User, Sale, OilSale, Fuel, Pump, OilProduct
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File
+from sqlmodel import Session, select, func, col
+from db.database import get_session, Attendant, User, UserRole, Sale, OilSale, Fuel, Pump, OilProduct, Attendance
 from datetime import datetime, date, time, timedelta
 from typing import Optional, List
 from pydantic import BaseModel
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from jose import JWTError, jwt
+from services.auth import SECRET_KEY, ALGORITHM, require_admin
+from pathlib import Path
+import os, uuid
 
 router = APIRouter(prefix="/api/employees", tags=["Employees"])
+
+UPLOAD_DIR = Path(__file__).resolve().parents[1] / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+ATTENDANCE_AUTH_MODE = os.getenv("ATTENDANCE_AUTH", "enforce").lower()
+_optional_bearer = HTTPBearer(auto_error=False)
+
+def attendance_actor(
+    request: Request,
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+    session: Session = Depends(get_session),
+) -> Optional[User]:
+    user = None
+    if creds:
+        try:
+            payload = jwt.decode(creds.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+            user = session.get(User, int(payload.get("sub")))
+        except (JWTError, ValueError, TypeError):
+            user = None
+    if user and not user.is_active:
+        user = None
+    if user:
+        return user
+    if ATTENDANCE_AUTH_MODE == "log":
+        print(f"[ATTENDANCE AUTH WARNING] no valid token on {request.method} {request.url.path}")
+        return None
+    raise HTTPException(401, "Sign in required", headers={"WWW-Authenticate": "Bearer"})
+
+def _require_self_or_admin(actor: Optional[User], user_id: int):
+    if actor is None:
+        return
+    if actor.role != UserRole.ADMIN and actor.id != user_id:
+        raise HTTPException(403, "You can only clock yourself in or out")
+
+def _add_note(existing: Optional[str], text: str) -> str:
+    return f"{existing} | {text}" if existing else text
+
+def _naive_not_future(dt: datetime, label: str) -> datetime:
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    if dt > datetime.now() + timedelta(minutes=1):
+        raise HTTPException(400, f"{label} time cannot be in the future")
+    return dt
 
 class AttendantCreate(BaseModel):
     name: str
@@ -18,7 +66,32 @@ class AttendantUpdate(BaseModel):
     contact: Optional[str] = None
     is_active: Optional[bool] = None
 
-@router.post("/attendants")
+class ClockInRequest(BaseModel):
+    attendant_id: int
+    clock_in_time: Optional[datetime] = None
+    notes: Optional[str] = None
+
+class ClockOutRequest(BaseModel):
+    attendant_id: int
+    clock_out_time: Optional[datetime] = None
+    notes: Optional[str] = None
+
+class UserClockInRequest(BaseModel):
+    user_id: int
+    notes: Optional[str] = None
+
+class UserClockOutRequest(BaseModel):
+    user_id: int
+    attendance_id: Optional[int] = None       
+    clock_out_time: Optional[datetime] = None
+    notes: Optional[str] = None
+
+class UserManualClockInRequest(BaseModel):
+    user_id: int
+    clock_in_time: Optional[datetime] = None
+    notes: Optional[str] = None
+
+@router.post("/attendants", dependencies=[Depends(require_admin)])
 def add_attendant(data: AttendantCreate, session: Session = Depends(get_session)):
     clean = data.name.strip()
     if session.exec(select(Attendant).where(func.lower(Attendant.name) == clean.lower())).first():
@@ -44,7 +117,7 @@ def list_names(session: Session = Depends(get_session)):
     names = session.exec(select(Attendant.name).where(Attendant.is_active == True).order_by(Attendant.name)).all()
     return names if names else ["Attendant 1","Attendant 2","Attendant 3"]
 
-@router.put("/attendants/{attendant_id}")
+@router.put("/attendants/{attendant_id}", dependencies=[Depends(require_admin)])
 def update_attendant(attendant_id: int, data: AttendantUpdate, session: Session = Depends(get_session)):
     att = session.get(Attendant, attendant_id)
     if not att: raise HTTPException(404, "Not found")
@@ -61,7 +134,55 @@ def update_attendant(attendant_id: int, data: AttendantUpdate, session: Session 
     session.add(att); session.commit(); session.refresh(att)
     return att
 
-@router.patch("/attendants/{attendant_id}/rename")
+@router.post("/attendants/{attendant_id}/upload-image", dependencies=[Depends(require_admin)])
+async def upload_attendant_image(
+    attendant_id: int,
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+):
+    att = session.get(Attendant, attendant_id)
+    if not att:
+        raise HTTPException(404, "Attendant not found")
+
+    allowed_types = ["image/jpeg", "image/png", "image/webp"]
+    if file.content_type not in allowed_types:
+        raise HTTPException(400, "Only JPEG, PNG, and WebP images are allowed")
+
+    file_bytes = await file.read()
+    if len(file_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(400, "Image too large (max 5 MB)")
+
+    ext = file.filename.split(".")[-1].lower() if file.filename and "." in file.filename else "jpg"
+    if ext not in ("jpg", "jpeg", "png", "webp"):
+        ext = "jpg"
+    filename = f"attendant_{attendant_id}_{uuid.uuid4().hex[:8]}.{ext}"
+    file_path = UPLOAD_DIR / filename
+    with open(file_path, "wb") as f:
+        f.write(file_bytes)
+
+    old_url = getattr(att, "image_url", None)
+    if old_url:
+        old_path = UPLOAD_DIR / Path(old_url).name
+        if old_path.exists() and old_path.name.startswith("attendant_"):
+            try:
+                old_path.unlink()
+            except OSError:
+                pass
+
+    rel_url = f"/static/uploads/{filename}"
+    att.image_url = rel_url
+    att.updated_at = datetime.now()
+    session.add(att)
+    session.commit()
+    session.refresh(att)
+
+    return {
+        "message": "Image uploaded locally",
+        "attendant_id": att.id,
+        "image_url": rel_url
+    }
+
+@router.patch("/attendants/{attendant_id}/rename", dependencies=[Depends(require_admin)])
 def rename_attendant(attendant_id: int, new_name: str = Query(...), session: Session = Depends(get_session)):
     att = session.get(Attendant, attendant_id)
     if not att: raise HTTPException(404, "Not found")
@@ -72,14 +193,14 @@ def rename_attendant(attendant_id: int, new_name: str = Query(...), session: Ses
     session.add(att); session.commit(); session.refresh(att)
     return att
 
-@router.patch("/attendants/{attendant_id}/deactivate")
+@router.patch("/attendants/{attendant_id}/deactivate", dependencies=[Depends(require_admin)])
 def deactivate(attendant_id: int, session: Session = Depends(get_session)):
     att = session.get(Attendant, attendant_id)
     att.is_active = False; att.deactivated_at = datetime.now(); att.updated_at = datetime.now()
     session.add(att); session.commit()
     return {"message": f"{att.name} deactivated"}
 
-@router.delete("/attendants/{attendant_id}")
+@router.delete("/attendants/{attendant_id}", dependencies=[Depends(require_admin)])
 def remove(attendant_id: int, force: bool = False, session: Session = Depends(get_session)):
     att = session.get(Attendant, attendant_id)
     cnt = session.exec(select(func.count()).select_from(Sale).where(Sale.attendant_name == att.name)).one()
@@ -88,7 +209,7 @@ def remove(attendant_id: int, force: bool = False, session: Session = Depends(ge
     session.delete(att); session.commit()
     return {"message": f"{att.name} removed"}
 
-@router.post("/attendants/seed-defaults")
+@router.post("/attendants/seed-defaults", dependencies=[Depends(require_admin)])
 def seed(session: Session = Depends(get_session)):
     if session.exec(select(Attendant)).first(): return {"message": "already seeded"}
     for n in ["Attendant 1","Attendant 2","Attendant 3"]:
@@ -96,9 +217,332 @@ def seed(session: Session = Depends(get_session)):
     session.commit()
     return {"message": "seeded"}
 
+@router.get("/attendance/logs")
+def get_attendance_logs(
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    attendant_id: Optional[int] = Query(None),
+    session: Session = Depends(get_session)
+):
+    from db.database import Attendance
+    stmt = (
+        select(Attendance, Attendant.name)
+        .outerjoin(Attendant, Attendance.attendant_id == Attendant.id)
+        .where(Attendance.attendant_id != None)
+    )
+    
+    if start_date:
+        stmt = stmt.where(Attendance.clock_in >= datetime.combine(start_date, time.min))
+    if end_date:
+        stmt = stmt.where(Attendance.clock_in <= datetime.combine(end_date, time.max))
+    if attendant_id:
+        stmt = stmt.where(Attendance.attendant_id == attendant_id)
+
+    rows = session.exec(stmt.order_by(Attendance.clock_in.desc())).all()
+    logs = []
+    for att, att_name in rows:
+        logs.append({
+            "id": att.id,
+            "attendant_id": att.attendant_id,
+            "attendant_name": att_name or "Unknown Attendant",
+            "clock_in": att.clock_in.isoformat() if att.clock_in else None,
+            "clock_out": att.clock_out.isoformat() if att.clock_out else None,
+            "hours_worked": att.hours_worked or 0.0,
+            "notes": att.notes,
+            "is_active_shift": att.clock_out is None
+        })
+    return logs
+
+@router.get("/attendance/summary")
+def get_daily_attendance_summary(
+    target_date: Optional[date] = Query(None, description="Single day. Omit for all time"),
+    start_date: Optional[date] = Query(None, description="Start of range (inclusive)"),
+    end_date: Optional[date] = Query(None, description="End of range (inclusive)"),
+    session: Session = Depends(get_session)
+):
+    try:
+        from db.database import Attendance
+        stmt = select(Attendance, Attendant.name, Attendant.image_url).outerjoin(
+            Attendant, Attendance.attendant_id == Attendant.id
+        ).where(
+            Attendance.attendant_id != None
+        )
+
+        if target_date:
+            stmt = stmt.where(
+                Attendance.clock_in >= datetime.combine(target_date, time.min),
+                Attendance.clock_in <= datetime.combine(target_date, time.max)
+            )
+        if start_date:
+            stmt = stmt.where(Attendance.clock_in >= datetime.combine(start_date, time.min))
+        if end_date:
+            stmt = stmt.where(Attendance.clock_in <= datetime.combine(end_date, time.max))
+
+        records = session.exec(stmt.order_by(Attendance.clock_in.desc())).all()
+        currently_clocked_in = []
+        completed_shifts = []
+        total_hours = 0.0
+
+        for att, name, image_url in records:
+            item = {
+                "id": att.id,
+                "attendant_id": att.attendant_id,
+                "attendant_name": name or "Unknown",
+                "image_url": image_url,
+                "date": att.clock_in.date().isoformat() if att.clock_in else None,
+                "clock_in": att.clock_in.strftime("%H:%M:%S") if att.clock_in else None,
+                "clock_out": att.clock_out.strftime("%H:%M:%S") if att.clock_out else None,
+                "hours_worked": att.hours_worked or 0.0
+            }
+            if att.clock_out is None:
+                currently_clocked_in.append(item)
+            else:
+                completed_shifts.append(item)
+                total_hours += att.hours_worked or 0.0
+
+        return {
+            "date": target_date.isoformat() if target_date else None,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
+            "total_present": len(records),
+            "currently_active_count": len(currently_clocked_in),
+            "total_hours_logged": round(total_hours, 2),
+            "active_attendants": currently_clocked_in,
+            "completed_shifts": completed_shifts
+        }
+    except ImportError:
+        return {
+            "date": target_date.isoformat() if target_date else None,
+            "start_date": None,
+            "end_date": None,
+            "total_present": 0,
+            "currently_active_count": 0,
+            "total_hours_logged": 0.0,
+            "active_attendants": [],
+            "completed_shifts": []
+        }
+
+@router.post("/user-attendance/login-clock-in")
+def user_login_clock_in(
+    req: UserClockInRequest,
+    session: Session = Depends(get_session),
+    actor: Optional[User] = Depends(attendance_actor)
+):
+    _require_self_or_admin(actor, req.user_id)
+    user = session.get(User, req.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    today_date = date.today()
+    existing = session.exec(
+        select(Attendance).where(
+            Attendance.user_id == req.user_id,
+            Attendance.attendant_id.is_(None),
+            Attendance.clock_out.is_(None),
+            Attendance.date == today_date
+        )
+    ).first()
+
+    if existing:
+        return {"message": f"{user.name} is already clocked in.", "attendance_id": existing.id}
+
+    new_attendance = Attendance(
+        user_id=user.id,
+        attendant_id=None,
+        clock_in=datetime.now(),
+        date=today_date,
+        notes=req.notes
+    )
+    session.add(new_attendance)
+    session.commit()
+    session.refresh(new_attendance)
+
+    return {"message": f"Successfully clocked in {user.name}", "attendance_id": new_attendance.id}
+
+@router.get("/user-attendance/status")
+def user_attendance_status(user_id: int = Query(...), session: Session = Depends(get_session)):
+    user = session.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    open_rec = session.exec(
+        select(Attendance).where(
+            Attendance.user_id == user_id,
+            Attendance.attendant_id.is_(None),
+            Attendance.clock_out.is_(None),
+        ).order_by(Attendance.clock_in.desc())
+    ).first()
+
+    if not open_rec:
+        return {"clocked_in": False, "attendance_id": None, "clock_in": None, "notes": None}
+
+    return {
+        "clocked_in": True,
+        "attendance_id": open_rec.id,
+        "clock_in": open_rec.clock_in.isoformat() if open_rec.clock_in else None,
+        "notes": open_rec.notes,
+    }
+
+@router.post("/user-attendance/clock-out")
+def user_clock_out(req: UserClockOutRequest, session: Session = Depends(get_session),
+                   actor: Optional[User] = Depends(attendance_actor)):
+    _require_self_or_admin(actor, req.user_id)
+    user = session.get(User, req.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    stmt = select(Attendance).where(
+        Attendance.user_id == req.user_id,
+        Attendance.attendant_id.is_(None),
+        Attendance.clock_out.is_(None),
+    )
+    if req.attendance_id:
+        stmt = stmt.where(Attendance.id == req.attendance_id)
+    open_session = session.exec(stmt.order_by(Attendance.clock_in.desc())).first()
+
+    if not open_session:
+        return {"message": f"{user.name} is not currently clocked in.", "clocked_out": False}
+
+    effective_clock_out = req.clock_out_time or datetime.now()
+    if effective_clock_out.tzinfo is not None:
+        effective_clock_out = effective_clock_out.astimezone().replace(tzinfo=None)
+    if effective_clock_out > datetime.now() + timedelta(minutes=1):
+        raise HTTPException(status_code=400, detail="Clock-out time cannot be in the future")
+    if effective_clock_out < open_session.clock_in:
+        raise HTTPException(status_code=400, detail="Clock-out time cannot be earlier than clock-in time")
+
+    if not req.attendance_id and not req.clock_out_time \
+            and effective_clock_out - open_session.clock_in > timedelta(hours=24):
+        return {"message": f"{user.name} has an open shift older than 24 hours. Ask an admin to close it.",
+                "clocked_out": False}
+
+    open_session.clock_out = effective_clock_out
+    open_session.hours_worked = round((effective_clock_out - open_session.clock_in).total_seconds() / 3600.0, 2)
+    if req.notes:
+        open_session.notes = f"{open_session.notes} | Out Note: {req.notes}" if open_session.notes else f"Out Note: {req.notes}"
+
+    session.add(open_session)
+    session.commit()
+    session.refresh(open_session)
+
+    return {
+        "message": f"{user.name} clocked out successfully",
+        "clocked_out": True,
+        "attendance_id": open_session.id,
+        "clock_in": open_session.clock_in.isoformat(),
+        "clock_out": open_session.clock_out.isoformat(),
+        "hours_worked": open_session.hours_worked,
+    }
+
+@router.get("/admin/attendance/overview")
+def get_admin_attendance_overview(
+    target_date: Optional[date] = Query(None, description="Single day. Omit for all time"),
+    date_from: Optional[date] = Query(None, description="Start of range (inclusive)"),
+    date_to: Optional[date] = Query(None, description="End of range (inclusive)"),
+    session: Session = Depends(get_session)
+):
+    date_filters = []
+    if target_date:
+        date_filters.append(Attendance.date == target_date)
+    if date_from:
+        date_filters.append(Attendance.date >= date_from)
+    if date_to:
+        date_filters.append(Attendance.date <= date_to)
+
+    att_stmt = (
+        select(Attendance, Attendant.name)
+        .outerjoin(Attendant, Attendance.attendant_id == Attendant.id)
+        .where(Attendance.attendant_id.is_not(None), *date_filters)
+        .order_by(Attendance.clock_in.desc())
+    )
+    att_records = session.exec(att_stmt).all()
+
+    attendant_logs = []
+    att_active_count = 0
+    att_total_hours = 0.0
+
+    for att, name in att_records:
+        is_active = att.clock_out is None
+        if is_active:
+            att_active_count += 1
+        else:
+            att_total_hours += att.hours_worked or 0.0
+
+        attendant_logs.append({
+            "id": att.id,
+            "attendant_id": att.attendant_id,
+            "user_id": att.user_id,
+            "type": "Attendant",
+            "name": name or "Unknown Attendant",
+            "date": att.date.isoformat() if att.date else None,
+            "clock_in": att.clock_in.isoformat() if att.clock_in else None,
+            "clock_out": att.clock_out.isoformat() if att.clock_out else None,
+            "hours_worked": att.hours_worked or 0.0,
+            "notes": att.notes,
+            "is_active": is_active
+        })
+
+    usr_stmt = (
+        select(Attendance, User.name, User.role)
+        .outerjoin(User, Attendance.user_id == User.id)
+        .where(
+            Attendance.user_id.is_not(None),
+            Attendance.attendant_id.is_(None),
+            *date_filters
+        )
+        .order_by(Attendance.clock_in.desc())
+    )
+    usr_records = session.exec(usr_stmt).all()
+
+    user_logs = []
+    usr_active_count = 0
+    usr_total_hours = 0.0
+
+    for att, name, role in usr_records:
+        is_active = att.clock_out is None
+        if is_active:
+            usr_active_count += 1
+        else:
+            usr_total_hours += att.hours_worked or 0.0
+
+        role_str = role.value if hasattr(role, "value") else str(role or "Cashier")
+
+        user_logs.append({
+            "id": att.id,
+            "attendant_id": att.attendant_id,
+            "user_id": att.user_id,
+            "type": f"User ({role_str})",
+            "name": name or "Unknown User",
+            "date": att.date.isoformat() if att.date else None,
+            "clock_in": att.clock_in.isoformat() if att.clock_in else None,
+            "clock_out": att.clock_out.isoformat() if att.clock_out else None,
+            "hours_worked": att.hours_worked or 0.0,
+            "notes": att.notes,
+            "is_active": is_active
+        })
+
+    return {
+        "date": target_date.isoformat() if target_date else None,
+        "date_from": date_from.isoformat() if date_from else None,
+        "date_to": date_to.isoformat() if date_to else None,
+        "summary": {
+            "total_attendants_active": att_active_count,
+            "total_users_active": usr_active_count,
+            "combined_active_now": att_active_count + usr_active_count,
+            "total_attendant_hours": round(att_total_hours, 2),
+            "total_user_hours": round(usr_total_hours, 2),
+        },
+        "attendant_logs": attendant_logs,
+        "user_logs": user_logs,
+        "combined_logs": sorted(
+            attendant_logs + user_logs,
+            key=lambda x: x["clock_in"] or "",
+            reverse=True
+        )
+    }
+
 @router.get("/")
 def list_cashiers(session: Session = Depends(get_session)):
-    """List all user accounts that can be cashiers"""
     users = session.exec(select(User).order_by(User.name)).all()
     result = []
     for u in users:
@@ -221,6 +665,15 @@ def get_cashier_history(
                     "payment_method": s.payment_method or "cash",
                     "receipt_no": s.receipt_no,
                     "pump_name": it["pump_name"],
+                    "discount_amount": float(getattr(s, "discount_amount", 0) or 0),
+                    "gcash_amount": float(getattr(s, "gcash_amount", 0) or 0),
+                    "fuel_sales": [{
+                        "fuel_name": it["product_name"],
+                        "liters_sold": float(s.liters_sold or 0.0),
+                        "price_per_liter": float(s.price_per_liter or 0.0),
+                        "total_amount": float(s.total_amount or 0.0),
+                    }],
+                    "oil_sales": [],
                     "sold_at": s.sold_at.isoformat() if isinstance(s.sold_at, datetime) else str(s.sold_at or datetime.now()),
                     "recorded_by": user.name
                 })
@@ -232,6 +685,15 @@ def get_cashier_history(
                     "attendant_name": att_val,
                     "quantity": float(s.quantity or 0.0),
                     "unit": "pcs",
+                    "discount_amount": float(getattr(s, "discount_amount", 0) or 0),
+                    "gcash_amount": float(getattr(s, "gcash_amount", 0) or 0),
+                    "fuel_sales": [],
+                    "oil_sales": [{
+                        "product_name": it["product_name"],
+                        "quantity": int(s.quantity or 0),
+                        "price_per_unit": float(s.price_per_unit or 0.0),
+                        "total_amount": float(s.total_amount or 0.0),
+                    }],
                     "price": float(s.price_per_unit or 0.0),
                     "total_amount": float(s.total_amount or 0.0),
                     "amount_paid": float(paid_val),
@@ -246,14 +708,31 @@ def get_cashier_history(
             first_sale = items[0]["sale"]
             item_descriptions = []
             grand_total = 0.0
+            fuel_lines, oil_lines = [], []
+            discount_sum = 0.0
+            gcash_sum = 0.0
 
             for it in items:
                 s = it["sale"]
                 grand_total += float(s.total_amount or 0.0)
+                discount_sum += float(getattr(s, "discount_amount", 0) or 0)
+                gcash_sum += float(getattr(s, "gcash_amount", 0) or 0)
                 if it["type"] == "fuel":
                     item_descriptions.append(f"{it['product_name']} ({s.liters_sold}L)")
+                    fuel_lines.append({
+                        "fuel_name": it["product_name"],
+                        "liters_sold": float(s.liters_sold or 0.0),
+                        "price_per_liter": float(s.price_per_liter or 0.0),
+                        "total_amount": float(s.total_amount or 0.0),
+                    })
                 else:
                     item_descriptions.append(f"{it['product_name']} ({s.quantity} pcs)")
+                    oil_lines.append({
+                        "product_name": it["product_name"],
+                        "quantity": int(s.quantity or 0),
+                        "price_per_unit": float(s.price_per_unit or 0.0),
+                        "total_amount": float(s.total_amount or 0.0),
+                    })
 
             combined_name = " + ".join(item_descriptions)
 
@@ -274,6 +753,10 @@ def get_cashier_history(
                 "attendant_name": first_sale.attendant_name or "Unknown",
                 "quantity": float(len(items)),
                 "unit": "items",
+                "discount_amount": round(discount_sum, 2),
+                "gcash_amount": round(gcash_sum, 2),
+                "fuel_sales": fuel_lines,
+                "oil_sales": oil_lines,
                 "price": round(grand_total / len(items), 2) if items else 0.0,
                 "total_amount": round(grand_total, 2),
                 "amount_paid": round(grand_paid, 2),
@@ -350,7 +833,6 @@ def get_all_cashiers_history(
     end_date: Optional[date] = None,
     session: Session = Depends(get_session)
 ):
-    """For defense: compare cashiers if you have 2 shifts"""
     users = session.exec(select(User)).all()
     result = []
     for u in users:

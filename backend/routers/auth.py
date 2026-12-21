@@ -1,17 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import HTMLResponse
 from sqlmodel import Session, select
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, EmailStr
-from ..db.database import get_session, User, UserRole
-from ..services.auth import hash_password, verify_password, create_access_token, get_current_user, require_admin
-import os
-from google.oauth2 import id_token as google_id_token
-from google.auth.transport import requests as google_requests
+from db.database import get_session, User, UserRole
+from services.auth import hash_password, verify_password, create_access_token, get_current_user, require_admin
+import os, secrets, time, html
+from urllib.parse import urlencode
+import httpx
 from dotenv import load_dotenv
 load_dotenv()
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-
-GOOGLE_CLIENT_ID = os.getenv("CLIENT_ID")
 
 class AdminLoginRequest(BaseModel):
     email: EmailStr
@@ -20,9 +21,6 @@ class AdminLoginRequest(BaseModel):
 class EmployeeLoginRequest(BaseModel):
     email: EmailStr
     password: str
-
-class GoogleLoginRequest(BaseModel):
-    id_token: str
 
 class CreateAccountRequest(BaseModel):
     name: str
@@ -36,6 +34,12 @@ class TokenResponse(BaseModel):
     role: str
     name: str
     user: dict | None = None
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+    role: UserRole = UserRole.EMPLOYEE
 
 @router.post("/admin/login", response_model=TokenResponse)
 def admin_login(data: AdminLoginRequest, session: Session = Depends(get_session)):
@@ -70,58 +74,6 @@ def employee_login(data: EmployeeLoginRequest, session: Session = Depends(get_se
         name=user.name,
         user={"id": user.id, "name": user.name, "email": user.email, "role": user.role}
     )
-
-@router.post("/employee/google-login", response_model=TokenResponse)
-def employee_google_login(data: GoogleLoginRequest, session: Session = Depends(get_session)):
-    if not GOOGLE_CLIENT_ID:
-        raise HTTPException(status_code=500, detail="GOOGLE_CLIENT_ID not configured on server")
-    try:
-        idinfo = google_id_token.verify_oauth2_token(
-            data.id_token, google_requests.Request(), GOOGLE_CLIENT_ID
-        )
-        
-        email = idinfo.get("email")
-        email_verified = idinfo.get("email_verified", False)
-        name = idinfo.get("name") or idinfo.get("given_name") or email.split("@")[0]
-
-        if not email or not email_verified:
-            raise HTTPException(401, "Google email not verified")
-        user = session.exec(select(User).where(User.email == email)).first()
-
-        if not user:
-            user = User(
-                name=name,
-                email=email,
-                password_hash=hash_password(os.urandom(16).hex()),
-                role=UserRole.EMPLOYEE,
-                is_active=True
-            )
-            session.add(user)
-            session.commit()
-            session.refresh(user)
-
-        if user.role != UserRole.EMPLOYEE:
-            raise HTTPException(403, "This Google account is not an employee")
-        if not user.is_active:
-            raise HTTPException(403, "Account disabled")
-
-        token = create_access_token({"sub": user.id, "role": user.role})
-        return TokenResponse(
-            access_token=token,
-            role=user.role,
-            name=user.name,
-            user={"id": user.id, "name": user.name, "email": user.email, "role": user.role}
-        )
-
-    except ValueError as e:
-        raise HTTPException(401, f"Invalid Google token: {str(e)}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"[GOOGLE LOGIN ERROR] {e}")
-        import traceback; traceback.print_exc()
-        raise HTTPException(500, f"Google login failed: {str(e)}")
-
 
 @router.post("/refresh", response_model=TokenResponse)
 def refresh_token(current_user: User = Depends(get_current_user)):
@@ -158,6 +110,36 @@ def create_account(
     token = create_access_token({"sub": user.id, "role": user.role})
     return TokenResponse(access_token=token, role=user.role, name=user.name)
 
+@router.post("/register", response_model=TokenResponse)
+def register_user(data: RegisterRequest, session: Session = Depends(get_session)):
+    existing_user = session.exec(select(User).where(User.email == data.email)).first()
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email address is already registered.")
+
+    if data.role == UserRole.ADMIN:
+        existing_admin = session.exec(select(User).where(User.role == UserRole.ADMIN)).first()
+        if existing_admin:
+            raise HTTPException(status_code=400, detail="An admin account already exists in the system.")
+
+    new_user = User(
+        name=data.name,
+        email=data.email,
+        password_hash=hash_password(data.password),
+        role=data.role,
+        is_active=True
+    )
+    session.add(new_user)
+    session.commit()
+    session.refresh(new_user)
+
+    token = create_access_token({"sub": new_user.id, "role": new_user.role})
+    return TokenResponse(
+        access_token=token,
+        role=new_user.role,
+        name=new_user.name,
+        user={"id": new_user.id, "name": new_user.name, "email": new_user.email, "role": new_user.role}
+    )
+
 @router.get("/me")
 def get_me(current_user: User = Depends(get_current_user)):
     return {
@@ -167,10 +149,64 @@ def get_me(current_user: User = Depends(get_current_user)):
         "role": current_user.role
     }
 
-@router.get("/debug/users")
-def debug_users(session: Session = Depends(get_session)):
-    users = session.exec(select(User)).all()
-    return [
-        {"id": u.id, "name": u.name, "email": u.email, "role": str(u.role), "active": u.is_active}
-        for u in users
-    ]
+@router.post("/users/{user_id}/deactivate")
+def deactivate_user(
+    user_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_admin),
+):
+    target = session.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == current_user.id:
+        raise HTTPException(400, "You cannot deactivate your own account")
+    if target.role == UserRole.ADMIN:
+        raise HTTPException(400, "Admin accounts cannot be deactivated")
+    if not target.is_active:
+        return {"id": target.id, "name": target.name, "active": False, "message": "Account already deactivated"}
+
+    target.is_active = False
+    session.add(target)
+    session.commit()
+    session.refresh(target)
+    return {"id": target.id, "name": target.name, "active": target.is_active, "message": "Account deactivated"}
+
+@router.post("/users/{user_id}/reactivate")
+def reactivate_user(
+    user_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_admin),
+):
+    target = session.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    target.is_active = True
+    session.add(target)
+    session.commit()
+    session.refresh(target)
+    return {"id": target.id, "name": target.name, "active": target.is_active, "message": "Account reactivated"}
+
+@router.delete("/users/{user_id}")
+def delete_user(
+    user_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(require_admin),
+):
+    target = session.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == current_user.id:
+        raise HTTPException(400, "You cannot delete your own account")
+    if target.role == UserRole.ADMIN:
+        raise HTTPException(400, "Admin accounts cannot be deleted")
+
+    name = target.name
+    try:
+        session.delete(target)
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(
+            409, "This account has linked records (e.g. sales) and can't be deleted. Deactivate it instead."
+        )
+    return {"id": user_id, "name": name, "message": "Account deleted"}
