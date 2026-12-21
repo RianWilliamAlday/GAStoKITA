@@ -1,12 +1,10 @@
 import flet as ft
-import os, requests, time
+import os, time
 from datetime import datetime, date, timedelta
-from concurrent.futures import ThreadPoolExecutor
 from pages.api_client import get_unified_history, export_history_csv
 
-DARK_RED   = "#A61E22"
+DARK_RED   = "#8B0000"
 TEXT_WHITE = "#FFFFFF"
-BASE_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 
 def history_page(page: ft.Page, auth: dict):
     page.title = "Transaction History"
@@ -284,7 +282,10 @@ def history_page(page: ft.Page, auth: dict):
     def show_snack(msg, color=DARK_RED):
         snack = ft.SnackBar(content=ft.Text(msg, color="white"), bgcolor=color, open=True)
         page.overlay.append(snack)
-        page.update()
+        try:
+            page.update()
+        except Exception:
+            pass
 
     def go_dashboard(e):
         from pages.admin_dashboard import dashboard_page

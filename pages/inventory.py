@@ -1,8 +1,10 @@
 import flet as ft
-import time, threading, traceback
+import time, traceback
+from datetime import datetime
+from decimal import Decimal, ROUND_FLOOR
 from pages.api_client import (
-    get_fuels, get_oils, restock_fuel, update_fuel_price,
-    dipstick_convert, sync_dipstick, create_oil_product, restock_oil,
+    API_URL, get_fuels, get_oils, restock_fuel, update_fuel_price,
+    dipstick_convert, sync_dipstick, get_dipstick_logs, create_oil_product, restock_oil,
     update_oil, update_fuel_threshold, get_daily_liters_summary, upload_oil_image
 )
 
@@ -18,6 +20,21 @@ def open_dialog_compat(page: ft.Page, dialog: ft.AlertDialog):
 
 def close_dialog_compat(page: ft.Page, dialog=None):
     page.pop_dialog()
+
+def space_left(capacity, current) -> float:
+    free = Decimal(str(round(float(capacity or 0), 6))) - Decimal(str(round(float(current or 0), 6)))
+    if free <= 0:
+        return 0.0
+    return float(free.quantize(Decimal("0.01"), rounding=ROUND_FLOOR))
+
+def format_12h(ts) -> str:
+    if not ts:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return dt.strftime("%b %d, %Y %I:%M %p")
+    except Exception:
+        return str(ts)
 
 def inventory_page(page: ft.Page, auth: dict):
     page.title = "Inventory"
@@ -112,6 +129,149 @@ def inventory_page(page: ft.Page, auth: dict):
                     page.update()
         page.run_thread(bg)
 
+    def open_dipstick_history(e=None, initial_fuel_id: int | None = None):
+        fuels = auth.get("fuels_cache") or []
+        filter_options = [ft.dropdown.Option(key="all", text="All Fuels")] + [
+            ft.dropdown.Option(key=str(f["id"]), text=f["name"]) for f in fuels
+        ]
+        fuel_filter = ft.Dropdown(
+            label="Filter by Fuel",
+            width=180,
+            options=filter_options,
+            value=str(initial_fuel_id) if initial_fuel_id is not None else "all",
+        )
+        rows_col = ft.Column(
+            spacing=0,
+            scroll=ft.ScrollMode.AUTO,
+            height=360,
+            controls=[
+                ft.Container(
+                    padding=24,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.ProgressRing(color=DARK_RED),
+                )
+            ],
+        )
+
+        def render_logs(logs: list):
+            if not logs:
+                rows_col.controls = [
+                    ft.Container(
+                        padding=30,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Text("No dipstick sync records found.", size=13, color="#6B7280"),
+                    )
+                ]
+                return
+
+            built = []
+            for idx, item in enumerate(logs):
+                diff = float(item.get("difference", 0) or 0)
+                diff_color = GREEN if diff > 0 else "#DC2626" if diff < 0 else BLACK
+                diff_txt = f"{diff:+,.2f} L"
+                built.append(
+                    ft.Container(
+                        bgcolor="#FAFAFA" if idx % 2 == 0 else WHITE,
+                        border=ft.Border.only(bottom=ft.BorderSide(1, "#F3F4F6")),
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                        content=ft.Row(
+                            spacing=8,
+                            controls=[
+                                ft.Container(width=145, content=ft.Text(format_12h(item.get("synced_at")), size=11, color=BLACK)),
+                                ft.Container(width=85, content=ft.Text(str(item.get("fuel_name", "-")), size=12, weight=ft.FontWeight.BOLD, color=BLACK)),
+                                ft.Container(width=65, content=ft.Text(f"{item.get('input_cm', 0)} cm", size=12, color=BLACK)),
+                                ft.Container(width=95, content=ft.Text(f"{float(item.get('old_liters', 0)):,.2f} L", size=12, color="#4B5563")),
+                                ft.Container(width=95, content=ft.Text(f"{float(item.get('new_liters', 0)):,.2f} L", size=12, weight=ft.FontWeight.W_600, color=BLACK)),
+                                ft.Container(width=95, content=ft.Text(diff_txt, size=12, weight=ft.FontWeight.BOLD, color=diff_color)),
+                                ft.Container(width=90, content=ft.Text(str(item.get("synced_by") or "system"), size=11, color="#6B7280")),
+                            ],
+                        ),
+                    )
+                )
+            rows_col.controls = built
+
+        def fetch_logs(_=None):
+            rows_col.controls = [
+                ft.Container(
+                    padding=24,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.ProgressRing(color=DARK_RED),
+                )
+            ]
+            try:
+                rows_col.update()
+            except Exception:
+                pass
+
+            fid = None if fuel_filter.value == "all" else int(fuel_filter.value)
+
+            def bg():
+                try:
+                    logs = get_dipstick_logs(auth, fuel_id=fid, limit=100)
+                    render_logs(logs)
+                except Exception as ex:
+                    rows_col.controls = [
+                        ft.Container(
+                            padding=20,
+                            content=ft.Text(f"Failed to load records: {ex}", size=12, color=DARK_RED),
+                        )
+                    ]
+                try:
+                    rows_col.update()
+                except Exception:
+                    pass
+
+            page.run_thread(bg)
+
+        fuel_filter.on_change = fetch_logs
+
+        def h_cell(label: str, w: int):
+            return ft.Container(
+                width=w,
+                content=ft.Text(label, size=11, weight=ft.FontWeight.BOLD, color=BLACK),
+            )
+
+        table_header = ft.Container(
+            bgcolor="#F9FAFB",
+            border=ft.Border.only(bottom=ft.BorderSide(1, "#E5E7EB")),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=10),
+            content=ft.Row(
+                spacing=8,
+                controls=[
+                    h_cell("Date & Time", 145),
+                    h_cell("Fuel", 85),
+                    h_cell("Reading", 65),
+                    h_cell("System Stock", 95),
+                    h_cell("Actual Stock", 95),
+                    h_cell("Variance", 95),
+                    h_cell("Synced By", 90),
+                ],
+            ),
+        )
+
+        history_dialog = ft.AlertDialog(
+            title=ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.Text("Dipstick Sync Records", weight=ft.FontWeight.BOLD),
+                    fuel_filter,
+                ],
+            ),
+            content=ft.Container(
+                width=730,
+                border=ft.Border.all(1, "#E5E7EB"),
+                border_radius=8,
+                clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                content=ft.Column(spacing=0, tight=True, controls=[table_header, rows_col]),
+            ),
+            actions=[
+                ft.TextButton("Refresh", on_click=fetch_logs),
+                ft.FilledButton("Close", bgcolor=DARK_RED, color=WHITE, on_click=lambda ev: close_dialog_compat(page)),
+            ],
+        )
+        open_dialog_compat(page, history_dialog)
+        fetch_logs()
+
     def fuel_card(fuel: dict):
         fid, name, capacity, current = fuel["id"], fuel["name"], fuel["tank_capacity"], fuel["actual_liters"]
         percent, dipstick, threshold, price = fuel["display_percentage"], fuel.get("display_cm", 0), fuel["threshold"], fuel["price"]
@@ -165,16 +325,16 @@ def inventory_page(page: ft.Page, auth: dict):
             open_dialog_compat(page, dialog)
 
         def open_restock(e):
-            remaining = max(0, round(capacity - current, 2))
+            remaining = space_left(capacity, current)
             liters_field = ft.TextField(label="Liters to add", width=280, keyboard_type=ft.KeyboardType.NUMBER, autofocus=True)
-            cost_field = ft.TextField(label="Total cost", width=280, value="0", keyboard_type=ft.KeyboardType.NUMBER)
+            cost_field = ft.TextField(label="Cost", width=280, value="0", keyboard_type=ft.KeyboardType.NUMBER)
             price_field = ft.TextField(label="New selling price ₱ / L", width=280, value=str(price), keyboard_type=ft.KeyboardType.NUMBER)
             err = ft.Text("", size=11, color=DARK_RED)
 
             def fill_full(ev):
                 if remaining <= 0:
                     err.value = "Tank is already full"; err.update(); return
-                liters_field.value = str(int(remaining)) if remaining == int(remaining) else f"{remaining:.2f}"
+                liters_field.value = f"{remaining:.2f}".rstrip("0").rstrip(".")
                 liters_field.update()
                 err.value = ""; err.update()
 
@@ -185,6 +345,8 @@ def inventory_page(page: ft.Page, auth: dict):
                     s_price = float(price_field.value or 0)
                     if liters <= 0:
                         err.value="Enter liters > 0"; err.update(); return
+                    if liters > remaining + 1e-9:
+                        err.value = f"Only {remaining:,.2f}L of space left in the tank"; err.update(); return
                     if cost_val < 0:
                         err.value="Cost can't be negative"; err.update(); return
                     if s_price <= 0:
@@ -205,10 +367,10 @@ def inventory_page(page: ft.Page, auth: dict):
             dialog = ft.AlertDialog(
                 title=ft.Text(f"Restock {name}"),
                 content=ft.Column(tight=True, spacing=10, controls=[
-                    ft.Text(f"Current: {current:,.0f}L / {capacity:,}L", size=12),
-                    ft.Text(f"Space left: {remaining:,.0f}L", size=12, weight=ft.FontWeight.BOLD, color=DARK_RED),
+                    ft.Text(f"Current: {current:,.2f}L / {capacity:,}L", size=12),
+                    ft.Text(f"Space left: {remaining:,.2f}L", size=12, weight=ft.FontWeight.BOLD, color=DARK_RED),
                     liters_field,
-                    ft.OutlinedButton(content=f"FILL TO FULL - {remaining:,.0f}L", icon=ft.Icons.WATER_DROP, on_click=fill_full) if remaining > 0 else ft.Container(),
+                    ft.OutlinedButton(content=f"FILL TO FULL - {remaining:,.2f}L", icon=ft.Icons.WATER_DROP, on_click=fill_full) if remaining > 0 else ft.Container(),
                     cost_field,
                     price_field,
                     err
@@ -258,6 +420,15 @@ def inventory_page(page: ft.Page, auth: dict):
         bar_segments = []
         FIFO_COLORS = ["#8B0000", "#A82A2A", "#C94A4A", "#E07A7A"]
 
+        def batch_liters(b):
+            return float(b.get("remaining_liters", b.get("current_liters", b.get("liters_remaining", b.get("liters", b.get("quantity", 0))))))
+
+        empty_liters = max(0, capacity - current)
+        has_empty = empty_liters >= 1
+        visible_idx = [i for i, b in enumerate(batches) if batch_liters(b) > 0]
+        first_idx = visible_idx[0] if visible_idx else None
+        last_idx = visible_idx[-1] if visible_idx else None
+
         if batches:
             for i, b in enumerate(batches):
                 liters = float(b.get("remaining_liters", b.get("current_liters", b.get("liters_remaining", b.get("liters", b.get("quantity", 0))))))
@@ -273,16 +444,17 @@ def inventory_page(page: ft.Page, auth: dict):
                         tooltip=f"Batch {i+1} - {liters:,.0f}L @ ₱{price:.2f}",
                         alignment=ft.Alignment.CENTER,
                         border_radius=ft.BorderRadius.only(
-                            top_left=10 if i == 0 else 0, bottom_left=10 if i == 0 else 0
+                            top_left=10 if i == first_idx else 0, bottom_left=10 if i == first_idx else 0,
+                            top_right=10 if (i == last_idx and not has_empty) else 0,
+                            bottom_right=10 if (i == last_idx and not has_empty) else 0,
                         ),
                         content=ft.Text(
                             f"₱{batch_price:.2f}",
                             size=9, color=WHITE, weight=ft.FontWeight.BOLD
-                        ) if capacity and (liters / capacity) > 0.5 else None
+                        ) if capacity and (liters / capacity) > 0.1 else None
                     )
                 )
-            empty_liters = max(0, capacity - current)
-            if empty_liters > 0:
+            if has_empty:
                 bar_segments.append(
                     ft.Container(
                         expand=int(empty_liters) if empty_liters >= 1 else 1,
@@ -336,13 +508,13 @@ def inventory_page(page: ft.Page, auth: dict):
                 ]
             ),
             
-            ft.Row(legend_items, spacing=16, wrap=True) if legend_items else ft.Container(),
-
             ft.Row([
                 ft.Text("0L", size=9, color="#9CA3AF"),
                 ft.Text(f"Threshold {threshold_pct:.0f}%", size=9, color=ORANGE if is_below else "#6B7280", weight=ft.FontWeight.BOLD),
                 ft.Text(f"{capacity:,}L", size=9, color="#9CA3AF"),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+
+            ft.Row(legend_items, spacing=16, wrap=True) if legend_items else ft.Container(),
         ])
 
         return ft.Container(
@@ -370,9 +542,15 @@ def inventory_page(page: ft.Page, auth: dict):
                             ft.Row([
                                 ft.Container(
                                     expand=True, bgcolor="#F9FAFB", border_radius=6, padding=12,
+                                    ink=True, tooltip="Tap to view dipstick sync records",
+                                    on_click=lambda e, fuel_id=fid: open_dipstick_history(initial_fuel_id=fuel_id),
                                     content=ft.Column([
-                                        ft.Text("Dipstick", size=11, color=BLACK, weight=ft.FontWeight.W_600),
-                                        ft.Text(f"{dipstick} cm", size=16, weight=ft.FontWeight.BOLD, color=BLACK)
+                                        ft.Row([
+                                            ft.Text("Dipstick", size=11, color=BLACK, weight=ft.FontWeight.W_600),
+                                            ft.Icon(ft.Icons.HISTORY, size=12, color=DARK_RED)
+                                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                        ft.Text(f"{dipstick} cm", size=16, weight=ft.FontWeight.BOLD, color=BLACK),
+                                        ft.Text("Tap for sync logs", size=9, color=DARK_RED, italic=True)
                                     ], spacing=4)
                                 ),
                                 ft.Container(
@@ -567,8 +745,17 @@ def inventory_page(page: ft.Page, auth: dict):
         rows = []
         for i, oil in enumerate(oils):
             img_url = oil.get("image_url")
+            if img_url and img_url.startswith("/"):
+                img_url = f"{API_URL.rstrip('/')}{img_url}"
+
             img_control = (
-                ft.Image(src=img_url, width=IMG_SIZE, height=IMG_SIZE, fit=ft.BoxFit.COVER, border_radius=8) 
+                ft.Image(
+                    src=img_url, 
+                    width=IMG_SIZE, 
+                    height=IMG_SIZE, 
+                    fit=ft.BoxFit.COVER, 
+                    border_radius=8
+                ) 
                 if img_url else 
                 ft.Icon(ft.Icons.WATER_DROP_OUTLINED, size=40, color="grey")
             )
@@ -596,31 +783,55 @@ def inventory_page(page: ft.Page, auth: dict):
         page.controls.clear()
         page.add(dashboard_page(page, auth))
         page.update()
-        
+
     def open_dipstick(e):
         cmf = ft.TextField(label="Dipstick cm", width=200, keyboard_type=ft.KeyboardType.NUMBER, autofocus=True)
         drop = ft.Dropdown(label="Fuel Type", width=200, options=[ft.dropdown.Option("Regular"), ft.dropdown.Option("Premium"), ft.dropdown.Option("Diesel")], value="Regular")
         res = ft.Text("", size=12)
         err = ft.Text("", size=11, color=DARK_RED)
+
         def convert(ev):
             try:
-                cm=int(float(cmf.value or 0))
-                r=dipstick_convert(auth, cm, drop.value)
-                res.value=f"{cm}cm = {r['liters']}L ({r['percentage']:.1f}%)"; res.update()
-            except Exception as ex: err.value=str(ex); err.update()
+                cm = int(float(cmf.value or 0))
+                r = dipstick_convert(auth, cm, drop.value)
+                res.value = f"{cm}cm = {r['liters']}L ({r['percentage']:.1f}%)"
+                res.update()
+                err.value = ""
+                err.update()
+            except Exception as ex:
+                err.value = str(ex)
+                err.update()
+
         def sync(ev):
             try:
-                cm=int(float(cmf.value or 0))
+                cm = int(float(cmf.value or 0))
                 fuels = auth.get("fuels_cache") or get_fuels(auth)
-                f = next((x for x in fuels if x["name"]==drop.value), None)
-                if not f: err.value="Fuel not found"; err.update(); return
-                sync_dipstick(auth, f["id"], cm)
-                show_snack(f"{drop.value} synced to {cm}cm", GREEN)
+                fuel = next((x for x in fuels if x["name"] == drop.value), None)
+                if not fuel:
+                    err.value = "Fuel not found"
+                    err.update()
+                    return
+
+                sync_result = sync_dipstick(auth, fuel["id"], cm)
+                diff = float(sync_result.get("difference", 0) or 0)
+
                 close_dialog_compat(page)
+                show_snack(f"{drop.value} synced to {cm}cm ({diff:+,.2f} L)", GREEN)
                 auth.pop("fuels_cache", None)
                 load_fuels()
-            except Exception as ex: err.value=str(ex); err.update()
-        dialog = ft.AlertDialog(title=ft.Text("Dipstick Converter"), content=ft.Column(tight=True, controls=[drop, cmf, res, err]), actions=[ft.TextButton("Close", on_click=lambda e: close_dialog_compat(page)), ft.FilledButton("Convert", bgcolor=DARK_RED, color="white", on_click=convert), ft.FilledButton("Sync", bgcolor=GREEN, color="white", on_click=sync)])
+            except Exception as ex:
+                err.value = str(ex)
+                err.update()
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Dipstick Converter"),
+            content=ft.Column(tight=True, controls=[drop, cmf, res, err]),
+            actions=[
+                ft.TextButton("Close", on_click=lambda e: close_dialog_compat(page)),
+                ft.FilledButton("Convert", bgcolor=DARK_RED, color=WHITE, on_click=convert),
+                ft.FilledButton("Sync", bgcolor=GREEN, color=WHITE, on_click=sync),
+            ],
+        )
         open_dialog_compat(page, dialog)
 
     def open_add_oil(e):
@@ -728,6 +939,11 @@ def inventory_page(page: ft.Page, auth: dict):
         )
         open_dialog_compat(page, dialog)
 
+    dipstick_history_btn = ft.OutlinedButton(
+        content=ft.Row([ft.Icon(ft.Icons.HISTORY, size=16, color=DARK_RED), ft.Text("SYNC RECORDS", color=DARK_RED, size=12, weight=ft.FontWeight.BOLD)], spacing=6, tight=True),
+        style=ft.ButtonStyle(side=ft.BorderSide(1, DARK_RED)),
+        on_click=open_dipstick_history,
+    )
     dipstick_btn = ft.Button(content=ft.Row([ft.Icon(ft.Icons.STRAIGHTEN, size=16, color=WHITE), ft.Text("DIPSTICK CONVERTER", color=WHITE, size=12, weight=ft.FontWeight.BOLD)], spacing=6, tight=True), bgcolor=DARK_RED, on_click=open_dipstick)
     add_oil_btn = ft.Button(content=ft.Row([ft.Icon(ft.Icons.ADD, size=16, color=WHITE), ft.Text("ADD OIL", color=WHITE, size=12, weight=ft.FontWeight.BOLD)], spacing=6, tight=True), bgcolor=DARK_RED, on_click=open_add_oil, visible=False)
     
@@ -739,7 +955,7 @@ def inventory_page(page: ft.Page, auth: dict):
         on_click=open_global_restock_oil_dialog
     )
     
-    title_row = ft.Row(controls=[ft.Container(expand=True), dipstick_btn, add_oil_btn, restock_oil_btn], alignment=ft.MainAxisAlignment.END, spacing=10)
+    title_row = ft.Row(controls=[ft.Container(expand=True), dipstick_history_btn, dipstick_btn, add_oil_btn, restock_oil_btn], alignment=ft.MainAxisAlignment.END, spacing=10)
 
     FUEL_CARD_COLORS = {
         "regular": (GREEN, GREEN, "#DCEFE3"),
@@ -798,6 +1014,7 @@ def inventory_page(page: ft.Page, auth: dict):
         is_fuel = selected["tab"] == "fuel"
         fuel_summary_wrap.visible = is_fuel
         dipstick_btn.visible = is_fuel
+        dipstick_history_btn.visible = is_fuel
         add_oil_btn.visible = not is_fuel
         restock_oil_btn.visible = not is_fuel  
         
